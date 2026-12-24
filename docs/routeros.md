@@ -147,9 +147,9 @@ After replacing the certificate, start the agent once with `ROUTEROS_REPIN=1`.
 
 ## Neighbours
 
-RouterOS names a neighbour by the MAC its LLDP frames come from. On UniFi switches that is one above the MAC the controller
-knows them by (seen on a USW Aggregation and a US-8), and the topology would not link them. So when the switch has also
-learned the MAC one below, the agent reports that one.
+The controller links switches by their LLDP chassis ID, which the agent reads from `/ip/neighbor/lldp` (RouterOS 7.23 and
+later). An older RouterOS gives only the MAC the LLDP frames come from. On UniFi switches that is one above the chassis ID
+(seen on a USW Aggregation and a US-8), so there the agent reports the MAC one below when the switch has also learned it.
 
 ## Proven, and not
 

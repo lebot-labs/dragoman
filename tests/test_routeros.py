@@ -54,6 +54,8 @@ class FakeSwitch:
         self.calls.append((method, path, body))
         self.on_shared.append(self.shared)
         path, _, only = path.partition("?.proplist=")
+        if path not in self.menus and path == "/ip/neighbor/lldp":   # RouterOS before 7.23
+            raise routeros.Refused(f"{method} {path}: HTTP 400 no such command prefix")
         if self.refuse and re.search(self.refuse, path) and method != "GET":
             raise routeros.Refused(f"{method} {path}: HTTP 400 no")
         if path == "/execute":
@@ -274,8 +276,19 @@ class RouterOSTest(unittest.TestCase):
         self.assertEqual([(m["mac"], m["vlan"]) for m in row["mac_table"]], [("02:00:00:00:00:aa", 20)])
         self.assertEqual([(n["chassis_id"], n["local_port_idx"], n["port_id"]) for n in self.b.lldp()],
                          [("02:00:00:00:00:CC", 1, "Port 5")])
+        self.b._read_state(self.sw)
+        self.assertEqual(len([c for c in self.sw.calls if c[1].startswith("/ip/neighbor/lldp")]), 1)   # not asked again
         self.assertEqual(self.b.system(), {"uptime": 93784, "cpu": "7", "mem_total": 1000, "mem_used": 600})
         self.assertFalse(self.b.environment()["has_temperature"])
+
+    def test_lldp_neighbours_by_chassis_id(self):
+        self.sw.menus["/ip/neighbor/lldp"] = [
+            {"interface": "ether2,bridge", "mac-address": "02:00:00:00:00:DD", "lldp-chassis-id": "02:00:00:00:00:DC",
+             "lldp-port-id": "Port 1", "lldp-port-description": "Port 1"}]
+        self.b.tick()
+        self.assertEqual([(n["chassis_id"], n["local_port_idx"], n["port_id"]) for n in self.b.lldp()],
+                         [("02:00:00:00:00:DC", 2, "Port 1")])
+        self.assertNotIn("/ip/neighbor", [c[1] for c in self.sw.calls])
 
     def test_port_recovery(self):
         self.b.port_recovery(2)
@@ -628,6 +641,16 @@ class NeighbourTest(unittest.TestCase):
     def test_otherwise_it_is_what_routeros_says(self):
         self.assertEqual(self.chassis(), "02:00:00:00:01:00")
         self.assertEqual(self.chassis({"mac-address": "02:00:00:00:00:FF", "local": "true"}), "02:00:00:00:01:00")
+
+
+    def test_the_chassis_id_comes_first(self):
+        entry = {"interface": "ether1,bridge", "mac-address": "02:00:00:00:01:00", "lldp-port-id": "Port 7"}
+        seen = [{"mac-address": "02:00:00:00:00:FF", "local": "false"}]
+        for more, chassis, port in (({"lldp-chassis-id": "02:00:00:00:0a:01"}, "02:00:00:00:0A:01", "Port 7"),
+                                    ({"lldp-chassis-id": "core", "lldp-port-description": "SFP_ 7"},
+                                     "02:00:00:00:00:FF", "SFP_ 7")):
+            n = routeros.neighbours([{**entry, **more}], ["ether1"], seen)[0]
+            self.assertEqual((n["chassis_id"], n["port_id"]), (chassis, port))
 
 
 class ValuesTest(unittest.TestCase):

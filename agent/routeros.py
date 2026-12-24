@@ -1,7 +1,7 @@
 """MikroTik backend: a RouterOS 7 switch behind the UniFi controller, over its REST API (docs/routeros.md).
 
-  read     /interface, /interface/ethernet/monitor, the bridge's ports, MAC table and spanning-tree root, /ip/neighbor,
-           /system/resource
+  read     /interface, /interface/ethernet/monitor, the bridge's ports, MAC table and spanning-tree root,
+           /ip/neighbor/lldp, /system/resource
   LAG      a UniFi aggregation is an LACP bond dragoman-lag<N>, which takes its ports' place in the bridge
   PoE      only with ROUTEROS_POE set: written from MikroTik's manual, never run on a switch
   write    each port's pvid, frame types, edge and BPDU guard on the bridge, its comment (the UniFi name) and whether
@@ -40,6 +40,7 @@ PAUSE = 0.5                      # seconds between the requests of a reading, wi
 INTERFACE = (".id,name,type,default-name,running,disabled,rx-byte,tx-byte,rx-packet,tx-packet,rx-drop,tx-drop,rx-error,"
              "tx-error,link-downs")
 HOST = "mac-address,interface,on-interface,vid,local,invalid,dynamic"
+LLDP = "interface,mac-address,lldp-chassis-id,lldp-port-id,lldp-port-description"
 ROLLBACK = "dragoman-rollback"   # the scheduler entry's name
 OURS = "dragoman"                # the comment of a VLAN table entry the agent made
 READ_BACK = 10                   # seconds kept at the end of ROUTEROS_ROLLBACK to read the change back
@@ -422,9 +423,9 @@ def table(ports, interfaces, links, stp, hosts, bonds=(), members=()):
 
 
 def device_mac(mac, known):
-    """The MAC a neighbour goes by. RouterOS gives the one its LLDP frames come from, which on UniFi switches is one above
-    the device's own; the controller links devices by their own. `known` is the switch's learned MACs, upper case: the
-    MAC one below counts only when the switch has seen it."""
+    """The MAC a neighbour goes by, on RouterOS before 7.23. That gives the one its LLDP frames come from, which on UniFi
+    switches is one above the device's own; the controller links devices by their own. `known` is the switch's learned
+    MACs, upper case: the MAC one below counts only when the switch has seen it."""
     mac = mac.upper()
     below = f"{(int(mac.replace(':', ''), 16) - 1) % (1 << 48):012X}"
     below = ":".join(below[i:i + 2] for i in range(0, 12, 2))
@@ -432,17 +433,20 @@ def device_mac(mac, known):
 
 
 def neighbours(entries, ports, hosts=()):
-    """The inform's lldp_table from /ip/neighbor (MNDP and CDP neighbours are not LLDP and are left out). `hosts` is the
-    bridge's MAC table."""
+    """The inform's lldp_table from /ip/neighbor/lldp, or from the LLDP neighbours in /ip/neighbor, which come without
+    their chassis ID. `hosts` is the bridge's MAC table."""
     known = {h["mac-address"].upper() for h in hosts if h.get("mac-address") and not yes(h.get("local"))}
     out = []
     for n in entries:
         name = next((p for p in (n.get("interface") or "").split(",") if p in ports), None)
-        if name is None or "lldp" not in (n.get("discovered-by") or "") or not n.get("mac-address"):
+        if name is None or not n.get("mac-address"):
             continue
-        idx = ports.index(name) + 1
-        out.append({"chassis_id": device_mac(n["mac-address"], known), "is_wired": True, "local_port_idx": idx,
-                    "local_port_name": f"Port {idx}", "port_id": n.get("interface-name", ""), "port_descr": ""})
+        idx, chassis = ports.index(name) + 1, n.get("lldp-chassis-id") or ""
+        if not re.fullmatch(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", chassis):   # or it may be a name
+            chassis = device_mac(n["mac-address"], known)
+        port = n.get("interface-name") or n.get("lldp-port-description") or n.get("lldp-port-id") or ""
+        out.append({"chassis_id": chassis.upper(), "is_wired": True, "local_port_idx": idx,
+                    "local_port_name": f"Port {idx}", "port_id": port, "port_descr": ""})
     return out
 
 
@@ -468,7 +472,7 @@ class RouterOSBackend(PolledBackend):
         self.limits["max_aggregate_sessions"] = len(self.ports) // 2
         self.allow_reboot = os.environ.get("ROUTEROS_ALLOW_REBOOT", "0") == "1" and not self.read_only
         self.poe = int(os.environ.get("ROUTEROS_POE", "0") or 0)   # the budget in watts; 0: PoE left alone
-        self._raw, self._poe = None, {}
+        self._raw, self._poe, self._chassis_ids = None, {}, True
 
     # --- read ---------------------------------------------------------------------------------------------------
     def read_state(self):
@@ -509,8 +513,20 @@ class RouterOSBackend(PolledBackend):
         r = rest("GET", "/system/resource")
         system = {"uptime": seconds(r.get("uptime")), "cpu": r.get("cpu-load"), "mem_total": int(r["total-memory"]),
                   "mem_used": int(r["total-memory"]) - int(r["free-memory"])}
-        return rows, system, neighbours(rest("GET", "/ip/neighbor"), self.ports, hosts), \
+        return rows, system, neighbours(self._lldp_entries(rest), self.ports, hosts), \
             {**self._temperature(rest), **self._root(rest)}
+
+    def _lldp_entries(self, rest):
+        if self._chassis_ids:
+            try:
+                return rest("GET", "/ip/neighbor/lldp?.proplist=" + LLDP)
+            except Refused as exc:
+                if "no such command" not in str(exc):
+                    raise
+                self._chassis_ids = False   # not asked again
+                log.info("RouterOS before 7.23 on %s: no LLDP chassis IDs; neighbours go by their frames' MAC", self.host)
+        # MNDP and CDP neighbours are not LLDP.
+        return [n for n in rest("GET", "/ip/neighbor") if "lldp" in (n.get("discovered-by") or "")]
 
     def _root(self, rest):
         """The spanning tree's root and the bridge's own priority. The agent's MAC stays the root while the bridge is it:
