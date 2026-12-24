@@ -276,6 +276,11 @@ SPEC = [
             "Port map, UniFi port 1 first, e.g. `ether1-24,sfp-sfpplus1-2`.", required=True),
     Setting("ROUTEROS_BRIDGE", "bridge", "routeros", None, "The bridge those ports are in."),
     Setting("ROUTEROS_APPLY", "0", "routeros", flag, "`1` applies the translated config; `0` only logs what differs."),
+    Setting("ROUTEROS_READ_ONLY", "0", "routeros", flag,
+            "`1` only shows the switch: nothing is ever sent that could change it, the controller is offered no switch "
+            "feature, and its config is ignored (`docs/routeros.md`, \"Read-only\")."),
+    Setting("ROUTEROS_READ_EVERY", "0", "routeros", integer(0, 300),
+            "Seconds between readings of the switch, for one with a slow CPU; `0` reads it before every inform."),
     Setting("ROUTEROS_UPLINK", None, "routeros", integer(0),
             "UniFi port number of the uplink (unset or `0`: the up port with the most learned MACs).", empty_ok=True),
     Setting("ROUTEROS_ROLLBACK", "60", "routeros", integer(30, 600),
@@ -400,6 +405,10 @@ def validate(env):
         count = len(portcfg.expand_ports(env[ports]))
         if int(env.get(up) or 0) > count:
             errors.append(f"{up}={env[up]}: not a port in {ports} (1-{count})")
+    if backend == "routeros" and env.get("ROUTEROS_READ_ONLY") == "1":
+        for name in ("ROUTEROS_APPLY", "ROUTEROS_ALLOW_REBOOT"):
+            if env.get(name) == "1":
+                errors.append(f"{name}=1: not possible with ROUTEROS_READ_ONLY=1")
     if backend in ("routeros", "junos", "snmp"):
         off = sorted({f for f in env.get("DEVICE_FEATURES_OFF", "").split(",") if f}
                      - ({"igmp-snooping"} if backend == "routeros" else set()))
