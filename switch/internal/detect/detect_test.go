@@ -225,6 +225,7 @@ type driver struct {
 	now     []string          // rules and flags in place
 	calls   int
 	used    map[string]bool // devices touched
+	secured map[string]bool // ports that are locked already
 }
 
 func (d *driver) TCShow(args ...string) (string, error) {
@@ -301,6 +302,8 @@ func (d *driver) SetLocked(dev string, on bool) error {
 	return nil
 }
 
+func (d *driver) Locked() (map[string]bool, error) { return d.secured, nil }
+
 func (d *driver) TakesEdge() bool { return !d.refuse["edge"] }
 
 func newDriver(refuse ...string) *driver {
@@ -325,7 +328,7 @@ func request(t *testing.T, chip string, ports []fakePort, d *driver) Request {
 	return q
 }
 
-var all = openwrt.Features{Isolation: true, StormControl: true, EgressLimit: true, Mirroring: true, IGMPSnooping: true, Jumbo: true, BlockedClients: true, DHCPSnooping: true, LoopProtection: true, PortSecurity: true, EdgePorts: true}
+var all = openwrt.Features{Isolation: true, StormControl: true, EgressLimit: true, Mirroring: true, IGMPSnooping: true, Jumbo: true, BlockedClients: true, DHCPSnooping: true, LoopProtection: true, PortSecurity: true, EdgePorts: true, ACL: true, Dot1X: true}
 
 func TestFeaturesAreWhatTheDriverTakes(t *testing.T) {
 	d := newDriver()
@@ -340,7 +343,7 @@ func TestFeaturesAreWhatTheDriverTakes(t *testing.T) {
 	// RTL838x with the same driver: mirroring and drops, no policing.
 	d = newDriver("police-in", "police-out")
 	f, res := Features(request(t, "realtek,rtl8380-switch", board(8, modes1G, 2, 9970), d))
-	if f != (openwrt.Features{Isolation: true, Mirroring: true, IGMPSnooping: true, Jumbo: true, BlockedClients: true, DHCPSnooping: true, LoopProtection: true, PortSecurity: true, EdgePorts: true}) {
+	if f != (openwrt.Features{Isolation: true, Mirroring: true, IGMPSnooping: true, Jumbo: true, BlockedClients: true, DHCPSnooping: true, LoopProtection: true, PortSecurity: true, EdgePorts: true, ACL: true, Dot1X: true}) {
 		t.Errorf("RTL838x: %+v", f)
 	}
 	if !strings.Contains(res[1].Why, "refused:") || strings.Contains(res[1].Why, "\n") || len(d.now) != 0 {
@@ -421,7 +424,7 @@ func TestSettingsDecide(t *testing.T) {
 	d := newDriver()
 	q := request(t, "realtek,rtl9301-switch", board(8, modes1G, 0, 1500), d)
 	q.Set = map[string]bool{Isolation: false, StormControl: false, EgressLimit: false, Mirroring: false, IGMPSnooping: false, Jumbo: true,
-		BlockedClients: false, DHCPSnooping: false, LoopProtection: false, PortSecurity: false, EdgePorts: false}
+		BlockedClients: false, DHCPSnooping: false, LoopProtection: false, PortSecurity: false, EdgePorts: false, ACL: false, Dot1X: false}
 	if f, _ := Features(q); f != (openwrt.Features{Jumbo: true}) || d.calls != 0 {
 		t.Errorf("%+v after %d calls", f, d.calls)
 	}
@@ -471,6 +474,54 @@ func TestPortSecurityIsFoundBesideRules(t *testing.T) {
 	}
 }
 
+// The running agent's secured ports are not unlocked by a test beside it.
+func TestALockedPortIsNotTestedOn(t *testing.T) {
+	d := newDriver()
+	q := request(t, "realtek,rtl9301-switch", board(8, modes1G, 0, 1500), d)
+	d.secured = map[string]bool{}
+	for _, dev := range q.Layout.Netdevs()[:7] {
+		d.secured[dev] = true
+	}
+	last := q.Layout.Netdevs()[7]
+	if r := q.testLock(q.Layout.Netdevs()[:2]); !r.On || len(d.used) != 1 || !d.used[last] {
+		t.Errorf("%+v, touched %v", r, d.used)
+	}
+	d.secured[last] = true
+	if r := q.testLock(nil); r.Tested {
+		t.Errorf("%+v", r)
+	}
+}
+
+// 802.1X that goes off opens every port it closes. An upgrade with no port left to test on must not do that, nor the restart
+// after it; a driver that refuses the lock does.
+func TestDot1XOutlivesAnUpgrade(t *testing.T) {
+	d := newDriver()
+	q := request(t, "realtek,rtl9301-switch", board(8, modes1G, 0, 1500), d)
+	Features(q)
+	upgraded := func(day string) {
+		write(t, q.Reader.Root, "proc/sys/kernel/version", "#0 SMP Fri Jan  "+day+" 10:00:00 2027\n")
+	}
+	for _, dev := range q.Layout.Netdevs() { // as netifd leaves a controlled port without a link
+		if err := os.RemoveAll(filepath.Join(q.Reader.Root, "sys/class/net", dev, "brport")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	upgraded("1")
+	for range 2 {
+		if f, _ := Features(q); !f.Dot1X {
+			t.Error("802.1X off after an upgrade")
+		}
+	}
+	upgraded("2")
+	for _, dev := range q.Layout.Netdevs() {
+		write(t, q.Reader.Root, "sys/class/net/"+dev+"/brport/isolated", "0\n")
+	}
+	d.refuse["locked"] = true
+	if f, _ := Features(q); f.Dot1X || f.PortSecurity {
+		t.Errorf("the driver refuses the lock: %+v", f)
+	}
+}
+
 // An agent that starts beside the rules of an older one, with DHCP snooping on every port but the uplink and no record of
 // earlier tests. It happened on the first switch: every tc feature read as missing.
 func TestTheAgentsOwnRulesAreNotInItsWay(t *testing.T) {
@@ -505,5 +556,21 @@ func TestTheAgentsOwnRulesAreNotInItsWay(t *testing.T) {
 	q, d = setup()
 	if f, _ := Features(q); f.StormControl || len(d.qdiscs) != 5 {
 		t.Errorf("%+v, qdiscs %v", f, d.qdiscs)
+	}
+}
+
+// Neither is turned on by itself, and an aggregation without the kernel's module would lose its ports.
+func TestOnlyWhenSet(t *testing.T) {
+	q := request(t, "realtek,rtl9301-switch", board(24, modes2G5, 2, 12258), newDriver())
+	if f, _ := Features(q); f.LAG || f.FlowControl {
+		t.Errorf("on by themselves: %+v", f)
+	}
+	q.Set = map[string]bool{LAG: true, FlowControl: true}
+	if f, _ := Features(q); f.LAG || !f.FlowControl {
+		t.Errorf("without the module: %+v", f)
+	}
+	write(t, q.Reader.Root, "sys/module/bonding/refcnt", "0\n")
+	if f, _ := Features(q); !f.LAG {
+		t.Errorf("set, with the module: %+v", f)
 	}
 }

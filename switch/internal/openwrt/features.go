@@ -20,7 +20,12 @@ type Features struct {
 	DHCPSnooping   bool
 	LoopProtection bool
 	PortSecurity   bool // locked ports
+	ACL            bool // IPv4 ACL rules (ACLRules)
+	LAG            bool // link aggregation
+	FlowControl    bool // pause frames as the controller says (flowOptions)
+	Routing        bool // networks routed on the switch
 	EdgePorts      bool // a spanning tree daemon that takes the ports' edge setting
+	Dot1X          bool // 802.1X
 }
 
 // Limit is cfg without the settings of features the switch does not do. The controller can send them all the same (it
@@ -53,6 +58,25 @@ func (c Cfg) Limit(f Features, notes *[]string) Cfg {
 		}
 		c.DHCPSnoop = ""
 	}
+	if !f.ACL {
+		if len(c.ACL) > 0 {
+			note("NO ACL RULE IS APPLIED: not available on this switch")
+		}
+		c.ACL = nil
+	}
+	c.FlowControl, c.LAG = f.FlowControl, f.LAG
+	if !f.Routing {
+		if c.L3.Enabled {
+			note("routing not available on this switch")
+		}
+		c.L3 = L3{}
+	}
+	if !f.Dot1X {
+		if c.dot1x.Status == "enabled" {
+			note("802.1X not available on this switch: every port is open")
+		}
+		c.dot1x = dot1xCfg{}
+	}
 	ports := map[int]*Port{}
 	for _, idx := range c.portIndexes() {
 		p := *c.Ports[idx]
@@ -77,8 +101,14 @@ func (c Cfg) Limit(f Features, notes *[]string) Cfg {
 		if !f.LoopProtection {
 			drop(p.Keys["keepalive"] == "enabled", "loop protection", "keepalive")
 		}
+		if !f.FlowControl {
+			drop(p.Keys["flowctrl"] == "enabled", "flow control (set feature flow_control)", "flowctrl")
+		}
 		if !f.PortSecurity {
 			drop(p.Keys["port-security"] == "enabled" && p.Keys["status"] != "disabled", "port security", "port-security")
+		}
+		if !f.LAG && p.Keys["opmode"] == "aggregate" {
+			drop(true, "link aggregation (set feature lag)", "opmode", "lag")
 		}
 		if !f.Mirroring && p.Keys["opmode"] == "mirror" {
 			drop(true, "mirroring", "opmode", "mirror_port")

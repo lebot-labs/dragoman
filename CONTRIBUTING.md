@@ -1,7 +1,9 @@
 # Contributing
 
-Bug reports, hardware reports, fixes and pull requests for any other switch are all welcome. The Juniper and
-SNMP backends have run on virtual switches only, and the MikroTik one has only read a real one: they are starting points for somebody with the hardware to finish.
+Bug reports, hardware reports, fixes and pull requests for any other switch are all welcome. The Juniper and SNMP
+backends have run on virtual switches only, the MikroTik RouterOS one has only read a real one, and the Brocade and Ruckus
+ICX, SwOS Lite and TP-Link Easy Smart ones have run on one switch each: they are starting points for somebody with the
+hardware to finish.
 This page is what a change needs to be merged.
 
 ## Setting up
@@ -65,9 +67,12 @@ at the top. These exist and need somebody with the hardware:
 
 - **MikroTik RouterOS 7** exists, and has made changes on a virtual MikroTik only (`docs/routeros.md`): reports from real
   switches, trying its PoE (`ROUTEROS_POE`), and isolation and storm control, are what it needs next.
-- **Juniper EX and QFX** likewise (`docs/junos.md`): a report of what it reads from live ports comes first.
-- **Brocade and Ruckus ICX** are shown read-only over SSH (`docs/fastiron.md`), from recorded output only: a report from a real
-  switch comes first, then a way to undo a change that cuts the agent off, which writing needs.
+- **MikroTik SwOS Lite** (`docs/swos.md`) and **TP-Link Easy Smart** (`docs/tplink.md`) have each run on one switch: reports from
+  other models are what they need next.
+- **Juniper EX and QFX** has run on a virtual Juniper only (`docs/junos.md`): a report of what it reads from a physical switch
+  comes first.
+- **Brocade and Ruckus ICX** are shown read-only over SSH (`docs/fastiron.md`) and have run on one ICX7250: PoE readings
+  and reports from other models come first, then a way to undo a change that cuts the agent off, which writing needs.
 - **TP-Link Omada and Netgear** are shown read-only over SNMP (`docs/snmp.md`). Setting VLANs on them needs somebody with
   the switch, to see what each model accepts and what undoes a change that cuts the agent off.
 - **OpenWrt switches** (`docs/switch.md`): the on-switch agent reads the ports and features of any switch with a DSA driver,

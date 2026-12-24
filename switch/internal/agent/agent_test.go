@@ -34,20 +34,22 @@ const (
 // fakeHost is uci and the init scripts, modelled: a committed config, what a batch has staged, and a count of
 // reloads. ReadNetwork and WriteNetwork take the file as `uci show` text.
 type fakeHost struct {
-	committed, staged     string
-	batches               []string
-	commits, reverts      int
-	reloads, writes       int
-	failBatch, failReboot bool
-	tc                    []string // tc calls, arguments joined
-	refuse                string   // filters with this in them are refused
-	aliases               map[string]string
-	aliasWrites           int
-	locks                 map[string]bool
-	statics               map[string]bool // netdev|mac|vlan
-	security              []string        // calls
-	refuseStatic          bool
-	edges                 []string
+	committed, staged   string
+	batches             []string
+	commits, reverts    int
+	reloads, writes     int
+	restarts            int
+	failBatch, byOthers bool
+	tc                  []string // tc calls, arguments joined
+	refuse              string   // filters with this in them are refused
+	aliases             map[string]string
+	aliasWrites         int
+	locks               map[string]bool
+	statics             map[string]bool // netdev|mac|vlan
+	security            []string        // calls
+	refuseStatic        bool
+	edges               []string
+	configsHost
 }
 
 func (h *fakeHost) SetAlias(dev, alias string) error {
@@ -65,6 +67,10 @@ func (h *fakeHost) Batch(batch string) error {
 	h.batches = append(h.batches, batch)
 	if h.failBatch {
 		return fmt.Errorf("uci: Parse error")
+	}
+	batch, err := h.batchOthers(batch)
+	if err != nil {
+		return err
 	}
 	n, err := ucisim.Parse(h.committed)
 	if err != nil {
@@ -84,7 +90,9 @@ func (h *fakeHost) Commit() error {
 }
 
 func (h *fakeHost) Revert() error                { h.reverts++; h.staged = ""; return nil }
+func (h *fakeHost) Staged() (bool, error)        { return h.byOthers, nil }
 func (h *fakeHost) ReloadNetwork() error         { h.reloads++; return nil }
+func (h *fakeHost) RestartNetwork() error        { h.restarts++; return nil }
 func (h *fakeHost) ReadNetwork() ([]byte, error) { return []byte(h.committed), nil }
 func (h *fakeHost) WriteNetwork(b []byte) error  { h.writes++; h.committed = string(b); return nil }
 func (h *fakeHost) Reboot() error                { return nil }
@@ -197,7 +205,7 @@ func newRig(t *testing.T, apply, adopted bool) *rig {
 	r := &rig{host: &fakeHost{committed: handmadeShow(t)}, ctl: ctl, logs: &bytes.Buffer{}, lldp: &fakeLLDP{},
 		now: time.Unix(1797866073, 0), dir: t.TempDir()}
 	cfg := config.Config{InformURL: srv.URL + "/inform", MAC: testMAC, Model: "US24PRO", ModelDisplay: "USW-Pro-24-PoE",
-		Version: "8.0.8.17876", Hostname: "sw", Uplink: "lan24", Apply: apply, Rollback: 90, StateDir: r.dir}
+		Version: "8.0.8.17876", Hostname: "sw", Uplink: "lan24", Apply: apply, Rollback: 90, L3Offload: true, StateDir: r.dir}
 	var st *inform.SessionState
 	if adopted {
 		ctl.key = siteKey
@@ -454,7 +462,7 @@ func TestDriftIsReappliedAtMostEveryTenMinutes(t *testing.T) {
 	if len(r.host.batches) != 2 {
 		t.Fatal("re-applied twice within ten minutes")
 	}
-	r.logged(t, "drift: the switch's network config differs from the applied config c8 (unifi_lan3)")
+	r.logged(t, "drift: the switch's config differs from the applied config c8 (unifi_lan3)")
 	r.now = r.now.Add(driftEvery)
 	r.cycle(t)
 	if len(r.host.batches) != 3 {
@@ -585,7 +593,7 @@ func TestResetStats(t *testing.T) {
 		t.Fatalf("port 1 rx %v tx %v, port 2 rx %v", p1["rx_bytes"], p1["tx_bytes"], p2["rx_bytes"])
 	}
 	// The baseline outlives a restart of the agent.
-	base, err := loadCounterBase(r.dir)
+	base, err := loadCounterBase(r.dir, "")
 	if err != nil || base["lan1"].RxBytes != 1000 {
 		t.Fatalf("saved %v %v", base, err)
 	}
@@ -668,7 +676,7 @@ func TestLoopProtectionAndVoice(t *testing.T) {
 	if !slices.Equal(loops.guarded, []string{"lan7", "lan11"}) {
 		t.Fatalf("BPDU guard on %v", loops.guarded)
 	}
-	r.logged(t, "port 24: BPDU guard not possible on the uplink")
+	r.logged(t, "port 24: BPDU guard not possible on an uplink")
 	if row := payload(t, r)["port_table"].([]any)[6].(map[string]any); row["error_disabled_reason"] != 2.0 {
 		t.Fatalf("port 7 %v", row)
 	}

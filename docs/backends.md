@@ -2,9 +2,10 @@
 
 A backend is the part of the agent that knows one kind of switch: it reads the switch for the inform and turns the
 controller's `system_cfg` into the switch's own configuration. The agent around it (inform, adoption, lifecycle,
-capability claims, the heartbeat) is the same for every switch. Six exist: the simulated switch (`Ports` in
+capability claims, the heartbeat) is the same for every switch. Eight exist: the simulated switch (`Ports` in
 `agent/dragoman.py`, `DEVICE_BACKEND=sim`), the Catalyst (`agent/cisco.py`, `DEVICE_BACKEND=cisco`, `docs/cisco.md`),
-MikroTik (`agent/routeros.py`, `routeros`, `docs/routeros.md`), Juniper (`agent/junos.py`, `junos`, `docs/junos.md`),
+MikroTik (`agent/routeros.py`, `routeros`, `docs/routeros.md`; on SwOS Lite `agent/swos.py`, `swos`, `docs/swos.md`),
+TP-Link Easy Smart (`agent/tplink.py`, `tplink`, `docs/tplink.md`), Juniper (`agent/junos.py`, `junos`, `docs/junos.md`),
 the read-only Brocade and Ruckus ICX (`agent/fastiron.py`, `fastiron`, `docs/fastiron.md`) and read-only SNMP (`agent/snmp.py`, `snmp`, `docs/snmp.md`). This page is the checklist for
 another.
 
@@ -28,12 +29,14 @@ when its keys do not arrive), `system()`, `lldp()`,
 `command()` dispatches to (`locate`, `power_cycle`, `port_recovery`, `clear_counters`, `block_client`),
 `blocked_sta()`, and the PoE hooks (`poe_ports`, `poe_budget`, `poe_status`, `set_poe_mode`, `apply_poe`).
 
+`forgotten()` is called when the controller forgets the device: stop keeping the switch on its config.
+
 Raise from `__init__` for a configuration the backend cannot run with; anything `apply()` raises is caught, logged
 and reported to the controller as a failed config.
 
 ## The shared base
 
-A new backend is shorter on `polled.PolledBackend` (`agent/polled.py`), as the MikroTik and Juniper ones are. `portcfg.parse()` turns
+A new backend is shorter on `polled.PolledBackend` (`agent/polled.py`), as all but the Catalyst and the simulated one are. `portcfg.parse()` turns
 the `system_cfg` into plain port settings (name, on or off, native and tagged VLANs, edge, BPDU guard), and the
 backend reads its switch into the same shape. The base then compares the two, holds the first push, seeds the
 controller, repairs drift and handles a switch that stops answering. The backend implements three methods:
@@ -43,6 +46,10 @@ controller, repairs drift and handles a switch that stops answering. The backend
 | `read_state()` | the port table, `system()`, `lldp()` and `environment()`, read now |
 | `read_config()` | the switch's configuration as a `portcfg.Config` |
 | `push(want, live)` | `True` once the switch runs `want`, read back over a new connection; it must undo a change that cuts the agent off |
+
+`unsettled()` says that the switch may still undo an earlier change by itself: nothing is compared or reported until then.
+`refused(want, live)` gives the reasons why `push()` would not send a config, which a dry run then logs.
+Read port names through `portcfg.clean_name()`, or one with a sign the controller's name loses never matches.
 
 A backend that cannot change its switch sets `read_only`: every config is then only compared and logged. `fit(want,
 notes)` is for where the switch cannot do everything `portcfg.Port` can say: it returns what the switch gets instead.

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"maps"
 	"slices"
 
 	"github.com/wmcparla/dragoman/switch/internal/openwrt"
@@ -24,9 +25,13 @@ func (a *Agent) syncSecurity() {
 		a.clearOldEntries(locked)
 	}
 	for _, dev := range a.layout.Netdevs() {
+		if _, ok := a.dot1x.Ports[dev]; ok { // the lock and the addresses are 802.1X's, which keeps to the list
+			delete(a.allowed, dev)
+			continue
+		}
 		want, on := a.secured[dev]
 		have, set := a.allowed[dev]
-		if on && locked[dev] && set && slices.Equal(want.MACs, have.MACs) && slices.Equal(want.VLANs, have.VLANs) {
+		if on && locked[dev] && set && !a.notAll[dev] && slices.Equal(want.MACs, have.MACs) && slices.Equal(want.VLANs, have.VLANs) {
 			continue
 		}
 		if !on && !locked[dev] {
@@ -61,12 +66,29 @@ func (a *Agent) syncSecurity() {
 			continue
 		}
 		a.logOnce("lock "+dev, "port security: %s takes only %d address(es)", dev, len(want.MACs))
+		// All of the list, also when some of it was not taken: what was has to come off again one day. The rest is tried
+		// again on the next cycle.
+		a.allowed[dev], a.notAll[dev] = want, !ok
 		if ok {
 			a.logOnce("static "+dev, "")
-			a.allowed[dev] = want
-		} else {
-			delete(a.allowed, dev) // tried again on the next cycle
 		}
+	}
+}
+
+// forgetProtection takes off what the controller that forgot the switch had asked of it and nobody could take back: blocked
+// clients and the other tc rules, port locks, shut ports. A restart would do the same.
+func (a *Agent) forgetProtection() {
+	if !a.cfg.Apply {
+		return
+	}
+	a.syncTC(nil)
+	a.secured = map[string]openwrt.Allowed{}
+	a.syncDot1X("")
+	if a.Loops != nil {
+		a.Loops.Watch(nil, nil)
+	}
+	if a.probation != nil {
+		a.probation.tc = nil
 	}
 }
 
@@ -82,7 +104,7 @@ func (a *Agent) clearOldEntries(locked map[string]bool) {
 		return
 	}
 	for _, e := range entries {
-		if e.Static && locked[e.Netdev] {
+		if _, ok := a.dot1x.Ports[e.Netdev]; e.Static && locked[e.Netdev] && !ok {
 			if err := a.host.DelStatic(e.Netdev, e.MAC, e.VLAN); err != nil {
 				a.log.Printf("port security: %s: old address %s not removed: %v", e.Netdev, e.MAC, err)
 			}
@@ -100,7 +122,7 @@ func (a *Agent) syncEdges(want map[string]string) {
 	if a.edges == nil {
 		a.edges = map[string]string{}
 	}
-	for _, dev := range a.layout.Netdevs() {
+	for _, dev := range slices.Sorted(maps.Keys(want)) {
 		if a.edges[dev] == want[dev] && !(again && want[dev] != "auto") {
 			continue
 		}

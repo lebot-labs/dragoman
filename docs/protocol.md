@@ -104,7 +104,7 @@ The payload needs nothing extra for this: adoption over inform worked with and w
 `_default_key` and `default` fields. It does need an IP-literal host in the reported `inform_url`: with
 `http://controller:8080/inform` the controller logged `invalid inform_ip controller` and answered HTTP 400 (empty
 body) until the device reported an address; the agent always reports the URL with its host resolved
-(`agent/lifecycle.py`). While `CISCO_APPLY=1` a Catalyst agent refuses an adoption over inform, as it refuses the
+(`agent/lifecycle.py`). While it applies (`CISCO_APPLY=1`, `ROUTEROS_APPLY=1` and so on) the agent refuses an adoption over inform, as it refuses the
 factory login over SSH (below), unless its first push is held (`FIRST_PUSH=hold`, `docs/seed.md`) and it stays on
 the controller in `INFORM_URL`: a new adoption brings the controller's default port settings.
 
@@ -254,6 +254,7 @@ the setting is `global_switch` unless a network is named):
 
 | Setting | Field | `system_cfg` |
 |---|---|---|
+| Flow control | `global_switch.flowctrl_enabled`, or a device's `flowctrl_enabled` once `global_switch.switch_exclusions` holds its MAC (otherwise `api.err.FlowControlChangeNotAllowed`) | `switch.port.N.flowctrl=enabled` on every port; the lines are gone when it is off. No capability asked for (10.6.109, 2026-12-23) |
 | Jumbo frames | `global_switch.jumboframe_enabled` | `switch.jumboframes=enabled` (`switch.mtu=9216` is constant) |
 | DHCP snooping | `global_switch.dhcp_snoop` | `switch.dhcp_snoop.status=enabled` (the default; it was on in the production capture too) |
 | DHCP guarding | network `dhcpguard_enabled` + `dhcpd_ip_1..3` | `switch.dhcp_guard.N.server=<ip>`, `.vlan=<VLAN id>`, `.status=enabled`; the network's own gateway address is added as one more server |
@@ -416,7 +417,8 @@ passthrough, 32 802.3bt type 3, 64 802.3bt type 4.
 ## Backends
 
 `agent/backend.py` is the contract between the agent and a switch: an abstract class with docstrings, which the
-simulated switch (`dragoman.Ports`) and the Catalyst backend (`cisco.CiscoBackend`) subclass. A backend
+simulated switch (`dragoman.Ports`), the Catalyst backend (`cisco.CiscoBackend`) and the base the other backends share
+(`polled.PolledBackend`, `docs/backends.md`) subclass. A backend
 implements `tick()`, `table()` and `apply(system_cfg)`, and overrides what its hardware can do of the rest:
 
 | Method | What |
@@ -433,7 +435,7 @@ implements `tick()`, `table()` and `apply(system_cfg)`, and overrides what its h
 | `poe_ports()`, `poe_budget()`, `poe_status()`, `set_poe_mode(port, mode)` | which ports have PoE and their `poe_caps`, the budget in watts, per-port readings (mode, power on, class, W, V, mA), and setting a mode (`auto`, `off`, `pasv24`, `passthrough`) |
 
 A port not in `poe_ports()` reports `port_poe: false` and `poe_caps: 0`, so the controller offers no PoE controls
-and no power cycle for it; `total_max_power` is `poe_budget()` (0 without PoE). The Catalyst backend has no PoE.
+and no power cycle for it; `total_max_power` is `poe_budget()` (0 without PoE). Only the RouterOS backend has PoE on a switch, with `ROUTEROS_POE` set (`docs/routeros.md`).
 The simulated one has PoE on its copper ports (`DEVICE_POE_PORTS`, `DEVICE_POE_CAPS`, `DEVICE_POE_BUDGET`): made-up
 powered devices on half its connected ports, a steady draw each, power given to the lowest port numbers first
 while the budget lasts, and a port whose device has no power (PoE off, a power cycle, over budget) reports its
@@ -463,8 +465,8 @@ the checks under "Lifecycle" (the key is taken either way, if it is 32 hex digit
 only from a login with the site's credentials: the factory login, which stays valid until a `system_cfg` with a
 `users.` section arrives, cannot move it to another controller or key (a controller that forgot the device without
 telling it gets it back as described under "Lifecycle"). Commands over 4096 characters are refused;
-a refused password is answered after 2 s and a client has 30 s to log in. The Catalyst backend also refuses an adoption
-made with the factory login while `CISCO_APPLY=1` (exit 1, logged), since before adoption, or after a Forget, that
+a refused password is answered after 2 s and a client has 30 s to log in. Every backend that can change its switch also refuses an
+adoption made with the factory login while it applies (`CISCO_APPLY=1` and so on; exit 1, logged), since before adoption, or after a Forget, that
 login is public and whoever adopts the agent would run the switch. It lets one through only when the first push is
 held and the new inform URL reaches the controller in `INFORM_URL` (`docs/seed.md`); otherwise adopt with applying
 paused, then turn it on. With `DEVICE_CONSOLE=1`, an interactive session (an admin's `ssh`) gets the backend's
@@ -504,7 +506,8 @@ Checked on the lab controller (Network 10.6.109) with scratch agents (a simulate
   device that sends none.
 - A firmware update is still offered (`upgradable: true`) without `fw_caps` FWUPDATE.
 
-The Catalyst backend claims `fw_caps` 1025 (SSH with SHA-512 passwords: the site's device login, `devauth.py`),
+What the other backends claim is `features` in each one's class, and their docs say what stands behind it. The Catalyst
+backend claims `fw_caps` 1025 (SSH with SHA-512 passwords: the site's device login, `devauth.py`),
 `feature_caps` 68690943 (L3 routing, STP, 802.1X, storm control, isolation, port security, LACP, jumbo frames,
 DHCP snooping, IGMP snooping, advanced IGMP snooping, LLDP-MED, egress rate limit, keepalive loop protection),
 `stp_caps` 3 (BPDU guard, auto edge), `storm_control_caps` 1, `vlan_caps` 6, `sys_error_caps` 2 (its `overheating`

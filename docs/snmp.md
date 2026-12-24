@@ -7,7 +7,8 @@
 
 `DEVICE_BACKEND=snmp` reads any managed switch that answers SNMPv2c with the standard MIBs: TP-Link Omada and JetStream,
 Netgear smart and fully managed models, and most others. Switches without SNMP do not work, Netgear's Plus series
-(GS105E, GS108E and the like) and TP-Link's Easy Smart series among them.
+(GS105E, GS108E and the like) and TP-Link's Easy Smart series among them
+(the latter has a backend of its own, `docs/tplink.md`).
 
 ## Setting up the switch
 
@@ -47,8 +48,9 @@ SFP+ when it runs at 10G or its name says so.
 
 ## The controller's settings
 
-Nothing the controller sends reaches the switch. The agent compares it with the switch's VLANs, port names and disabled
-ports, and logs the differences. With `CONTROLLER_URL` set it writes the switch's own settings into the controller
+Nothing the controller sends reaches the switch. The agent compares it with the switch's port names and disabled ports, and
+logs the differences. VLANs and spanning tree are compared only if the config mentions them: this backend does not claim
+them, and Network 10.6.109 then sends nothing about them. With `CONTROLLER_URL` set it writes the switch's own settings into the controller
 (`docs/seed.md`), so that the controller shows the ports as they are; a change made there has no effect on the switch.
 The controller still offers settings such as VLANs, and shows them as applied: remember that they are not.
 

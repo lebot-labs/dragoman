@@ -12,6 +12,8 @@ config dragoman 'main'
 	option rollback '90'
 	# The port toward the controller: it must stay enabled and in the management VLAN.
 	option uplink 'UPLINK_PORT'
+	# A second cable toward the controller that spanning tree keeps blocked until the uplink fails (docs/switch.md).
+	#option backup_uplink ''
 	# What the controller is told the switch is: a UniFi model with the same ports, as the controller draws its front.
 	#option model 'US24PRO'
 	#option model_display 'USW-Pro-24-PoE'
@@ -41,7 +43,16 @@ config dragoman 'main'
 	#option blocked_clients 'auto'
 	#option dhcp_snooping 'auto'
 	#option loop_protection 'auto'
+	#option acl 'auto'
 	#option port_security 'auto'
+	#option dot1x 'auto'
 	#option edge_ports 'auto'
 	#option igmp_snooping 'auto'
 	#option jumbo 'auto'
+	# Only on when set to 1; read about them in docs/switch.md first.
+	#option lag '0'
+	#option flow_control '0'
+	# Networks routed on the switch, in the chip where it can and else on its processor; off until you set 1. It needs firewall4.
+	#option l3_routing '0'
+	# 0 keeps routing out of the chip.
+	#option l3_offload '1'

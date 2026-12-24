@@ -21,7 +21,7 @@ import portcfg
 
 EX_CONFIG = 78   # sysexits.h: configuration error
 # A variable with one of these prefixes that is not in SPEC is a typo or a leftover, never ignored silently.
-PREFIXES = ("DEVICE_", "CISCO_", "ROUTEROS_", "JUNOS_", "FASTIRON_", "SNMP_", "CONTROLLER_", "HEARTBEAT_")
+PREFIXES = ("DEVICE_", "CISCO_", "ROUTEROS_", "SWOS_", "TPLINK_", "JUNOS_", "FASTIRON_", "SNMP_", "CONTROLLER_", "HEARTBEAT_")
 
 
 class Setting(NamedTuple):
@@ -112,6 +112,10 @@ def port_list(v):
     portcfg.expand_ports(v)
 
 
+def port_numbers(v):
+    portcfg.port_numbers(v)
+
+
 def index_list(v):
     if v != "auto" and not re.fullmatch(r"[0-9]{1,10}(-[0-9]{1,10})?(,[0-9]{1,10}(-[0-9]{1,10})?)*", v):
         raise ValueError("must be auto, or interface numbers like 1-24,49-52")
@@ -141,9 +145,10 @@ SPEC = [
     Setting("STATE_DIR", "/state", "all", None,
             "Where the agent keeps its key, the controller's config texts, its message log, the heartbeat and the "
             "switch's pinned identity. Mount a volume here; it must be writable by the container's user (uid 1000)."),
-    Setting("DEVICE_BACKEND", "sim", "all", choice("sim", "cisco", "routeros", "junos", "fastiron", "snmp"),
+    Setting("DEVICE_BACKEND", "sim", "all", choice("sim", "cisco", "routeros", "swos", "tplink", "junos", "fastiron", "snmp"),
             "`sim` (a simulated switch with made-up traffic), `cisco` (a Catalyst, `docs/cisco.md`), `routeros` (a "
-            "MikroTik, `docs/routeros.md`), `junos` (a Juniper EX or QFX, `docs/junos.md`), `fastiron` (a Brocade or Ruckus ICX, read-only, `docs/fastiron.md`) or `snmp` (TP-Link Omada, Netgear "
+            "MikroTik, `docs/routeros.md`), `swos` (a MikroTik on SwOS Lite, `docs/swos.md`), "
+            "`tplink` (a TP-Link Easy Smart, `docs/tplink.md`), `junos` (a Juniper EX or QFX, `docs/junos.md`), `fastiron` (a Brocade or Ruckus ICX, read-only, `docs/fastiron.md`) or `snmp` (TP-Link Omada, Netgear "
             "and others, read-only, `docs/snmp.md`)."),
     Setting("DEVICE_MAC", None, "all", mac,
             "The device's identity. Use a Ubiquiti OUI (recent Protect releases refuse other prefixes and Network "
@@ -300,6 +305,31 @@ SPEC = [
     Setting("ROUTEROS_REPIN", "0", "routeros", flag,
             "`1` replaces the pinned TLS certificate with what the switch presents next, once per start; unset it "
             "afterwards."),
+    # MikroTik SwOS Lite backend
+    Setting("SWOS_HOST", None, "swos", host, "The switch's management address.", required=True),
+    Setting("SWOS_PORT", "80", "swos", integer(1, 65535), "The port of its web page (HTTP only)."),
+    Setting("SWOS_USER", None, "swos", None, "Its login, `admin` on SwOS Lite.", required=True),
+    Setting("SWOS_PW", None, "swos", None, "Its password. Keep it in an env file.", secret=True, required=True),
+    Setting("SWOS_SFP", "2", "swos", integer(0, 48), "How many of its ports, the last ones, are SFP+ cages."),
+    Setting("SWOS_APPLY", "0", "swos", flag, "`1` applies the translated config; `0` only logs what differs."),
+    Setting("SWOS_UPLINK", None, "swos", integer(0),
+            "Port number of the uplink, required with `SWOS_APPLY=1`: its untagged VLAN and link are never changed "
+            "(unset or `0`: the up port with the most learned MACs).", empty_ok=True),
+    Setting("SWOS_PROTECT", None, "swos", port_numbers,
+            "Ports the agent must never change, e.g. `3,5-7`: a config that would change anything on one is refused whole "
+            "(`docs/swos.md`, \"Where the agent may run\").", empty_ok=True),
+    # TP-Link Easy Smart backend
+    Setting("TPLINK_HOST", None, "tplink", host, "The switch's management address.", required=True),
+    Setting("TPLINK_PORT", "80", "tplink", integer(1, 65535), "The port of its web page (HTTP only)."),
+    Setting("TPLINK_USER", None, "tplink", None, "Its login, usually `admin`.", required=True),
+    Setting("TPLINK_PW", None, "tplink", None,
+            "Its password. It travels in clear text; keep it in an env file.", secret=True, required=True),
+    Setting("TPLINK_UPLINK", None, "tplink", integer(1, 48),
+            "Port number of the uplink: its untagged VLAN and link are never changed.", required=True),
+    Setting("TPLINK_PROTECT", None, "tplink", port_numbers,
+            "Ports the agent must never change, e.g. `3,5-7`: a config that would change anything on one is refused whole "
+            "(`docs/tplink.md`, \"Where the agent may run\").", empty_ok=True),
+    Setting("TPLINK_APPLY", "0", "tplink", flag, "`1` applies the translated config; `0` only logs what differs."),
     # Juniper backend
     Setting("JUNOS_HOST", None, "junos", host, "The switch's management address.", required=True),
     Setting("JUNOS_PORT", "22", "junos", integer(1, 65535), "The SSH port that answers NETCONF (22, or 830)."),
@@ -312,6 +342,7 @@ SPEC = [
             "UniFi port number of the uplink (unset or `0`: the up port with the most learned MACs).", empty_ok=True),
     Setting("JUNOS_ROLLBACK", "2", "junos", integer(1, 60),
             "Minutes after which Junos undoes a commit the agent has not confirmed (`docs/junos.md`, \"Applying\")."),
+    Setting("JUNOS_ALLOW_REBOOT", "0", "junos", flag, "`1` lets the controller's Restart restart the switch."),
     Setting("JUNOS_REPIN", "0", "junos", flag,
             "`1` replaces the pinned SSH host key with what the switch presents next, once per start; unset it "
             "afterwards."),
@@ -346,7 +377,7 @@ SPEC = [
 
 BY_NAME = {s.name: s for s in SPEC}
 SCOPES = {"all": "all", "real": "all but sim", "sim": "sim", "cisco": "cisco", "routeros": "routeros",
-          "junos": "junos", "fastiron": "fastiron", "snmp": "snmp", "image": "health check"}
+          "swos": "swos", "tplink": "tplink", "junos": "junos", "fastiron": "fastiron", "snmp": "snmp", "image": "health check"}
 
 
 # --- checking ----------------------------------------------------------------------------------------------------
@@ -431,7 +462,9 @@ def validate(env):
         for name in ("ROUTEROS_APPLY", "ROUTEROS_ALLOW_REBOOT"):
             if env.get(name) == "1":
                 errors.append(f"{name}=1: not possible with ROUTEROS_READ_ONLY=1")
-    if backend in ("routeros", "junos", "fastiron", "snmp"):
+    if backend == "swos" and env.get("SWOS_APPLY") == "1" and not int(env.get("SWOS_UPLINK") or 0):
+        errors.append("SWOS_UPLINK: required with SWOS_APPLY=1 (nothing on SwOS undoes a change that cuts the agent off)")
+    if backend in ("routeros", "swos", "tplink", "junos", "fastiron", "snmp"):
         off = sorted({f for f in env.get("DEVICE_FEATURES_OFF", "").split(",") if f}
                      - ({"igmp-snooping"} if backend == "routeros" else set()))
         if off:

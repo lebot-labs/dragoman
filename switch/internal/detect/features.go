@@ -28,10 +28,15 @@ const (
 	LoopProtection = "loop_protection"
 	PortSecurity   = "port_security"
 	EdgePorts      = "edge_ports"
+	ACL            = "acl"
+	FlowControl    = "flow_control"
+	LAG            = "lag"
+	Routing        = "l3_routing"
+	Dot1X          = "dot1x"
 )
 
 // Names is every feature, in the order they are printed.
-var Names = []string{Isolation, StormControl, EgressLimit, Mirroring, BlockedClients, DHCPSnooping, LoopProtection, PortSecurity, EdgePorts, IGMPSnooping, Jumbo}
+var Names = []string{Isolation, StormControl, EgressLimit, Mirroring, BlockedClients, DHCPSnooping, LoopProtection, PortSecurity, Dot1X, ACL, EdgePorts, IGMPSnooping, Jumbo, FlowControl, LAG, Routing}
 
 // Host is what the tests change on the switch, for the moment they take.
 type Host interface {
@@ -39,6 +44,7 @@ type Host interface {
 	TCShow(args ...string) (string, error)
 	SetIsolated(netdev string, on bool) error
 	SetLocked(netdev string, on bool) error
+	Locked() (map[string]bool, error)
 	TakesEdge() bool // ustpd has the port_config method
 }
 
@@ -75,6 +81,14 @@ func Features(q Request) (openwrt.Features, []Result) {
 	var tests map[string]Result
 	results := make([]Result, 0, len(Names))
 	for _, name := range Names {
+		if name == LAG {
+			results = append(results, q.lag())
+			continue
+		}
+		if name == Routing { // a setting alone does not decide it
+			results = append(results, q.routing())
+			continue
+		}
 		if on, ok := q.Set[name]; ok {
 			results = append(results, Result{Name: name, On: on, Why: "set in the settings file"})
 			continue
@@ -92,6 +106,8 @@ func Features(q Request) (openwrt.Features, []Result) {
 			results = append(results, r)
 		case Jumbo:
 			results = append(results, q.jumbo())
+		case FlowControl:
+			results = append(results, Result{Name: name, Why: "only when set: off in UniFi then takes pause frames away from every port"})
 		default:
 			if !q.Switch.DSA {
 				results = append(results, Result{Name: name, Why: "no switch chip"})
@@ -137,8 +153,18 @@ func Features(q Request) (openwrt.Features, []Result) {
 			f.PortSecurity = r.On
 		case EdgePorts:
 			f.EdgePorts = r.On
+		case ACL:
+			f.ACL = r.On
+		case FlowControl:
+			f.FlowControl = r.On
+		case LAG:
+			f.LAG = r.On
+		case Routing:
+			f.Routing = r.On
+		case Dot1X:
+			f.Dot1X = r.On
 		}
-		if r.On && r.Tested {
+		if r.On && (r.Tested || tests[r.Name].On) {
 			found = append(found, r.Name)
 		}
 	}
@@ -146,6 +172,19 @@ func Features(q Request) (openwrt.Features, []Result) {
 		saveKnown(q.StateDir, kernel, board, append(found, known...))
 	}
 	return f, results
+}
+
+// lag is on only when set, and only with the kernel module: without it an aggregation's ports would be lost. That LACP gets
+// from the chip to the kernel has not been seen on a switch yet, so it is not turned on by itself.
+func (q Request) lag() Result {
+	r := Result{Name: LAG, Why: "only when set: not proven on a switch chip yet"}
+	if q.Set[LAG] {
+		r.On, r.Why = true, "set in the settings file"
+		if q.Reader.File("sys/module/bonding/refcnt") == "" && q.Reader.File("sys/class/net/bonding_masters") == "" {
+			r.On, r.Why = false, "set, but the bonding module is not there (package kmod-bonding)"
+		}
+	}
+	return r
 }
 
 // jumbo reads the largest MTU the driver takes. UniFi's jumbo frame size is fixed, so less is no use.
@@ -254,14 +293,23 @@ func (q Request) test(known []string) map[string]Result {
 		{BlockedClients, []string{"flower", "skip_sw", "src_mac", "02:00:00:00:00:01", "action", "drop"}},
 		{DHCPSnooping, []string{"protocol", "ip", "flower", "skip_sw", "ip_proto", "udp", "src_port", "67",
 			"action", "drop"}},
+		// Every key a rule can have; the port mask leaves one port, 0, which nobody uses.
+		{ACL, []string{"protocol", "ip", "flower", "skip_sw", "ip_proto", "udp", "src_ip", "192.0.2.0/25", "dst_ip",
+			"198.51.100.0/25", "src_port", "0/0xffff", "dst_port", "0/0xffff", "action", "drop"}},
 		{LoopProtection, []string{"protocol", "0x9000", "flower", "skip_sw", "dst_mac", "cf:00:00:00:00:00", "action", "trap"}},
 	} {
 		if need(r.name, 1) {
 			rule(r.name, free[0], []string{"ingress"}, r.args...)
 		}
 	}
-	if !slices.Contains(known, PortSecurity) {
-		out[PortSecurity] = q.testLock(free)
+	if !slices.Contains(known, PortSecurity) || !slices.Contains(known, Dot1X) {
+		r := q.testLock(free)
+		out[PortSecurity] = r
+		if r.Name = Dot1X; !r.Tested && slices.Contains(q.knownOnce(), Dot1X) {
+			// Off would open every port 802.1X closes. If the driver does not take the lock any more, they stay closed.
+			r.On, r.Why = true, "accepted by the driver before the last upgrade; "+r.Why
+		}
+		out[Dot1X] = r
 	}
 	if !slices.Contains(known, Isolation) {
 		out[Isolation] = q.testIsolation(free, why)
@@ -271,12 +319,17 @@ func (q Request) test(known []string) map[string]Result {
 
 // testLock sets and clears the locked flag of a port without a link. The bridge asks the driver before it takes the flag.
 // It takes one of the free ports, or, as tc rules are not in its way, any without a link: with DHCP snooping on, every port
-// but the uplink has a rule.
+// but the uplink has a rule. A port that is locked already is one the running agent secures, and is left alone.
 func (q Request) testLock(free []string) Result {
 	r := Result{Name: PortSecurity, Why: "not tested: no port without a link"}
+	locked, err := q.Host.Locked()
+	if err != nil {
+		r.Why = "not tested: the ports' locks not read: " + reason(err)
+		return r
+	}
 	ports := append(slices.Clone(free), q.Layout.Netdevs()...)
 	i := slices.IndexFunc(ports, func(dev string) bool {
-		return dev != q.Uplink && q.Reader.File("sys/class/net", dev, "carrier") != "1"
+		return dev != q.Uplink && !locked[dev] && q.Reader.Exists("sys/class/net", dev, "brport") && q.Reader.File("sys/class/net", dev, "carrier") != "1"
 	})
 	if i < 0 {
 		return r
@@ -411,6 +464,15 @@ func loadKnown(dir, kernel, board string) []string {
 	var k knownFeatures
 	if err != nil || json.Unmarshal(b, &k) != nil || k.Kernel != kernel || k.Board != board {
 		return nil // another kernel, another driver: test again
+	}
+	return k.Accepted
+}
+
+// knownOnce is what the last test found, on whatever kernel.
+func (q Request) knownOnce() []string {
+	var k knownFeatures
+	if b, err := os.ReadFile(filepath.Join(q.StateDir, featureFile)); q.StateDir == "" || err != nil || json.Unmarshal(b, &k) != nil {
+		return nil
 	}
 	return k.Accepted
 }

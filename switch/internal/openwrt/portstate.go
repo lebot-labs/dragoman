@@ -31,6 +31,24 @@ func speedOptions(s *Section, p *Port, l Layout, idx int, notes *[]string) {
 	s.set("autoneg", b2i(!forced)).set("speed", speed).set("duplex", b2i(full))
 }
 
+// flowOptions sets a port's pause frames both ways (switch.port.N.flowctrl=enabled) or not at all. Left alone, a port uses
+// them whenever the other end offers to, so off has to be written too. A copper port offers them to the other end; a cage
+// and a forced speed negotiate nothing that can be relied on, so there they are simply on or off.
+func flowOptions(s *Section, p *Port, l Layout, idx int) {
+	on := b2i(p.Keys["flowctrl"] == "enabled")
+	if l.Kind(idx) == Copper && slices.Equal(s.Get("autoneg"), []string{"1"}) {
+		s.set("pause", on).set("asym_pause", 0)
+		return
+	}
+	s.set("rxpause", on).set("txpause", on)
+}
+
+// PortEnabled says whether the controller has a port enabled.
+func PortEnabled(cfg Cfg, l Layout, netdev string) bool {
+	idx := l.PortIndex(netdev)
+	return idx != 0 && cfg.port(idx).Keys["status"] != "disabled"
+}
+
 func b2i(b bool) int {
 	if b {
 		return 1
@@ -43,7 +61,8 @@ func b2i(b bool) int {
 // port: it reaches only ports that are not isolated, as UniFi's port isolation), and isolate '0' when the controller
 // sends the key otherwise; without the key (a controller that does not see the claim) nothing is written. Every port
 // gets the same mtu (portMTU). The port's name has no place in UCI and is not translated.
-func portSections(cfg Cfg, l Layout, notes *[]string) []Section {
+// A member of an aggregation gets no isolation: the bond is the bridge port, and has it.
+func portSections(cfg Cfg, l Layout, lags map[int]LAG, notes *[]string) []Section {
 	var out []Section
 	power := PoEWanted(cfg, l, notes)
 	mtu := portMTU(cfg, l.MaxMTU, notes)
@@ -51,7 +70,10 @@ func portSections(cfg Cfg, l Layout, notes *[]string) []Section {
 		p := cfg.port(idx)
 		s := newSection(l.Netdev(idx), "device").set("name", l.Netdev(idx)).set("enabled", b2i(p.Keys["status"] != "disabled"))
 		speedOptions(s, p, l, idx, notes)
-		if v, ok := p.Keys["isolation"]; ok {
+		if cfg.FlowControl {
+			flowOptions(s, p, l, idx)
+		}
+		if v, ok := p.Keys["isolation"]; ok && lags[idx].Ports == nil {
 			s.set("isolate", b2i(v == "enabled"))
 		}
 		if on, ok := power[l.Netdev(idx)]; ok && l.Ports[idx-1].PSE {
@@ -59,6 +81,9 @@ func portSections(cfg Cfg, l Layout, notes *[]string) []Section {
 		}
 		if mtu > 0 {
 			s.set("mtu", mtu)
+		}
+		if cfg.dot1xMode(idx) != "" {
+			s.set("auth", 1) // netifd gives the port no VLAN until the agent, in control of it, says so
 		}
 		out = append(out, *s)
 	}

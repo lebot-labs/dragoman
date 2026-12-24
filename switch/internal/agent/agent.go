@@ -8,7 +8,6 @@ package agent
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"fmt"
 	"log"
 	"net"
@@ -37,14 +36,16 @@ const (
 	maxBackoff      = 60 * time.Second
 	settle          = 10 * time.Second // after the reload, before an answer counts for the probation
 	driftEvery      = 10 * time.Minute // at most one re-apply after drift in this time
-	clockLead       = 5 * time.Minute  // how far ahead of the agent's clock a controller's answer time is kept
+	clockLead       = 5 * time.Minute  // how far a controller's clock may be from the switch's to be taken for right
 )
 
 // Agent is one switch presenting itself to one controller.
 type Agent struct {
-	Loops LoopGuard  // loop protection and BPDU guard; nil: none
-	MED   MEDSender  // LLDP-MED; nil: none
-	PoE   poe.Source // nil: the switch has no PoE
+	Loops  LoopGuard     // loop protection and BPDU guard; nil: none
+	Backup BackupGuard   // the backup uplink; nil: none
+	MED    MEDSender     // LLDP-MED; nil: none
+	PoE    poe.Source    // nil: the switch has no PoE
+	Dot1X  Authenticator // 802.1X; nil: none
 
 	cfg      config.Config
 	host     Host
@@ -56,12 +57,11 @@ type Agent struct {
 	features openwrt.Features // what the switch does: the rest is neither claimed nor translated
 	now      func() time.Time
 
-	interval time.Duration // the controller's inform interval
-	failures int           // informs in a row with no answer, for the back-off
-	// lastAnswer is the newest server_time_in_utc taken on an adopted key (milliseconds); an answer not newer is a
-	// replay. Kept in memory only: a restart forgets it.
-	lastAnswer int64
-	logged     map[string]string // the last message of each kind logged once, so repeats stay quiet
+	interval time.Duration     // the controller's inform interval
+	failures int               // informs in a row with no answer, for the back-off
+	mark     replayMark        // the newest answer taken (replay.go)
+	synced   func() bool       // whether the clock was set from the network
+	logged   map[string]string // the last message of each kind logged once, so repeats stay quiet
 
 	show         openwrt.Show // the switch's network config, read once per inform
 	held         string       // a cfgversion that was refused or rolled back: not tried again until another comes
@@ -83,10 +83,15 @@ type Agent struct {
 	tcAt         time.Time                      // when syncTC last changed something
 	secured      map[string]openwrt.Allowed     // the last config's port security; nil before the first
 	allowed      map[string]openwrt.Allowed     // the addresses set on each locked port; nil: not known yet
+	notAll       map[string]bool                // locked ports with an address that was not taken
+	dot1x        openwrt.Dot1X                  // the last config's 802.1X
+	dot1xOn      bool                           // it is on in that config
 	edges        map[string]string              // the ports' edge setting as last sent to ustpd
 	edgesAt      time.Time
 	aliases      map[string]string // the port names as the agent last set them
 	aliasesKnown bool
+	routing      bool                          // networks are routed
+	fenceTried   time.Time                     // when the firewall was last asked to load its rules again
 	counterBase  map[string]telemetry.Counters // per port, the counters at its last Reset Stats
 }
 
@@ -102,6 +107,19 @@ type LoopGuard interface {
 	Recover(netdev string) bool
 }
 
+// BackupGuard keeps a backup uplink from making a loop (loopguard.Backup).
+type BackupGuard interface {
+	Watch(enabled bool)
+	Down() bool
+	Recover() bool
+}
+
+// Authenticator is 802.1X (dot1x.Service).
+type Authenticator interface {
+	Set(d openwrt.Dot1X, release []string)
+	Authorized(netdev string) bool
+}
+
 // MEDSender takes what each port tells phones (lldp.Service).
 type MEDSender interface {
 	SetMED(map[string]lldp.MED)
@@ -109,9 +127,12 @@ type MEDSender interface {
 
 // probation is an applied config waiting for proof that the controller can still be reached.
 type probation struct {
-	cfgversion string           // "" for a re-apply after drift
-	network    []byte           // /etc/config/network from before it
-	tc         []openwrt.TCRule // the tc rules from before it
+	cfgversion string            // "" for a re-apply after drift
+	network    []byte            // /etc/config/network from before it
+	others     map[string]string // the other configs it changed, from before it
+	tc         []openwrt.TCRule  // the tc rules from before it
+	tcOnly     bool              // the network config did not change
+	resumed    bool              // from before the agent was restarted
 	settleAt   time.Time
 	deadline   time.Time
 }
@@ -119,8 +140,9 @@ type probation struct {
 // New makes the agent for a switch with the ports of layout that does features. state is what LoadState returned (nil for a device never adopted).
 func New(cfg config.Config, layout openwrt.Layout, features openwrt.Features, host Host, tel telemetry.Reader,
 	nb Neighbours, state *inform.SessionState, logger *log.Logger) (*Agent, error) {
-	a := &Agent{cfg: cfg, layout: layout, features: features, host: host, tel: tel, nb: nb, log: logger, now: time.Now,
+	a := &Agent{cfg: cfg, layout: layout, features: features, host: host, tel: tel, nb: nb, log: logger, now: time.Now, synced: clockSynced,
 		interval: defaultInterval, logged: map[string]string{}, learned: map[string]time.Time{},
+		notAll:   map[string]bool{},
 		poeCycle: map[string]time.Time{}, poeTries: map[string]int{}}
 	hostname := cfg.Hostname
 	if hostname == "" {
@@ -141,18 +163,30 @@ func New(cfg config.Config, layout openwrt.Layout, features openwrt.Features, ho
 			u, config.Path, cfg.InformURL, cfg.StateDir, stateFile)
 	}
 	var err error
-	if a.counterBase, err = loadCounterBase(cfg.StateDir); err != nil {
+	if a.counterBase, err = loadCounterBase(cfg.StateDir, a.bootID()); err != nil {
 		a.log.Printf("counter resets not read (%v): totals are reported from the chip's counters", err)
+	}
+	if a.mark, err = loadMark(cfg.StateDir); err != nil {
+		return nil, err
 	}
 	j, err := loadJournal(cfg.StateDir)
 	if err != nil {
 		return nil, err
 	}
 	if j != nil {
-		// Stopped while a config was on probation: it is confirmed by the next answer or rolled back as usual.
+		// Stopped while a config was on probation: it is confirmed by the next answer or rolled back as usual. If that was
+		// before the commit, the batch is still staged.
+		if err := host.Revert(); err != nil {
+			a.log.Printf("uci revert failed: %v", err)
+		}
+		for _, c := range configNames(j.Others) {
+			if err := host.RevertConfig(c); err != nil {
+				a.log.Printf("uci revert failed: %v", err)
+			}
+		}
 		a.log.Printf("config %q was on probation when the agent stopped: confirmed by the controller's next answer "+
 			"or rolled back in %d s", j.CfgVersion, cfg.Rollback)
-		a.probation = &probation{cfgversion: j.CfgVersion, network: []byte(j.Network)} // times set by the first cycle
+		a.probation = &probation{cfgversion: j.CfgVersion, network: []byte(j.Network), others: j.Others, resumed: true} // times set by the first cycle
 	}
 	mode := "dry run: configs are logged, nothing is changed"
 	if cfg.Apply {
@@ -165,6 +199,7 @@ func New(cfg config.Config, layout openwrt.Layout, features openwrt.Features, ho
 
 // Run informs until ctx ends.
 func (a *Agent) Run(ctx context.Context) {
+	a.syncDot1X(a.session.State().SystemCfg) // not after the first inform: nobody watches the ports until then
 	for {
 		wait := a.cycle(ctx)
 		t := time.NewTimer(wait)
@@ -194,6 +229,8 @@ func (a *Agent) cycle(ctx context.Context) time.Duration {
 		a.applyDue()
 	}
 	a.syncSecurity()
+	a.syncRouting()
+	a.releaseDot1X()
 	started := a.now()
 	answered, wait := a.inform(ctx)
 	if p := a.probation; p != nil {
@@ -271,6 +308,10 @@ func (a *Agent) inform(ctx context.Context) (bool, time.Duration) {
 		a.log.Printf("inform: answer ignored: %s", reason)
 		return true, pendingWait
 	}
+	if text := badKey(plain, key); text != "" {
+		a.log.Printf("inform: answer ignored: it gives a key that is none (%s)", text)
+		return true, pendingWait
+	}
 	a.resetCounters(plain)
 	return true, a.handle(a.session.Apply(now, plain))
 }
@@ -280,33 +321,6 @@ func (a *Agent) backoff() time.Duration {
 	a.failures++
 	d := pendingWait << min(a.failures-1, 3)
 	return min(d, maxBackoff)
-}
-
-// replayed says why an answer on an adopted key is one the agent has had before, or "" (agent/lifecycle.py's
-// rule): every answer but a noop carries the controller's clock, and only a newer one is taken.
-func (a *Agent) replayed(plain []byte, key string) string {
-	if key == inform.DefaultKey {
-		return ""
-	}
-	var r struct {
-		Type string      `json:"_type"`
-		Time json.Number `json:"server_time_in_utc"`
-	}
-	if json.Unmarshal(plain, &r) != nil || r.Type == "noop" {
-		return ""
-	}
-	sent, err := r.Time.Int64()
-	if err != nil {
-		if a.lastAnswer != 0 {
-			return fmt.Sprintf("%q answer without the controller's time", r.Type)
-		}
-		return ""
-	}
-	if sent <= a.lastAnswer {
-		return fmt.Sprintf("%q answer not newer than the last one (played back?)", r.Type)
-	}
-	a.lastAnswer = min(sent, a.now().Add(clockLead).UnixMilli())
-	return ""
 }
 
 // handle acts on what the Session did with an answer and returns the wait before the next inform.
@@ -319,14 +333,14 @@ func (a *Agent) handle(effects []inform.Effect) time.Duration {
 			wait = a.interval
 		case inform.EffectAdoptingViaSetAdopt, inform.EffectAdoptingViaMgmtCfg:
 			a.log.Printf("adopted: the controller gave its key")
-			a.lastAnswer = 0
 			wait = soonWait
 		case inform.EffectCfgPending:
 			a.log.Printf("config %s received", e.Text)
 			wait = time.Second // applied at the start of the next cycle
 		case inform.EffectFactoryReset:
 			a.log.Printf("the controller forgot this device: back on the default key; the switch's network config is left as it is")
-			a.lastAnswer, a.held = 0, ""
+			a.held = ""
+			a.forgetProtection()
 			wait = soonWait
 		case inform.EffectRebooted:
 			if a.cfg.AllowReboot {
@@ -348,7 +362,11 @@ func (a *Agent) handle(effects []inform.Effect) time.Duration {
 			wait = time.Second // the rules are set at the start of the next cycle
 		case inform.EffectPortRecovery:
 			idx, _ := strconv.Atoi(e.Text)
-			if dev := a.layout.Netdev(idx); a.Loops == nil || dev == "" || !a.Loops.Recover(dev) {
+			if dev := a.layout.Netdev(idx); a.Backup != nil && dev != "" && dev == a.cfg.Backup {
+				if !a.Backup.Recover() {
+					a.log.Printf("re-enable of port %s: not shut", e.Text)
+				}
+			} else if a.Loops == nil || dev == "" || !a.Loops.Recover(dev) {
 				a.log.Printf("re-enable of port %s: not shut by loop protection or BPDU guard", e.Text)
 			}
 			wait = soonWait

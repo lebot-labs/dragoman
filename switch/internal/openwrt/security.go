@@ -19,7 +19,7 @@ type Allowed struct {
 // secured: everything behind it would need to be on the list, the controller first.
 //
 // The bridge holds an address on one port per VLAN, so one listed for several ports counts on the first only.
-func SecuredPorts(cfg Cfg, l Layout, uplink string, notes *[]string) map[string]Allowed {
+func SecuredPorts(cfg Cfg, l Layout, uplinks []string, notes *[]string) map[string]Allowed {
 	out := map[string]Allowed{}
 	taken := map[string]int{}
 	for idx := 1; idx <= l.NumPorts(); idx++ {
@@ -27,8 +27,12 @@ func SecuredPorts(cfg Cfg, l Layout, uplink string, notes *[]string) map[string]
 		if p.Keys["port-security"] != "enabled" || p.Keys["status"] == "disabled" || p.Keys["opmode"] == "mirror" {
 			continue
 		}
-		if l.Netdev(idx) == uplink {
-			*notes = append(*notes, fmt.Sprintf("port %d: port security not possible on the uplink", idx))
+		if p.Keys["opmode"] == "aggregate" && cfg.LAG {
+			*notes = append(*notes, fmt.Sprintf("port %d: port security not possible in an aggregation", idx))
+			continue
+		}
+		if slices.Contains(uplinks, l.Netdev(idx)) {
+			*notes = append(*notes, fmt.Sprintf("port %d: port security not possible on an uplink", idx))
 			continue
 		}
 		var a Allowed
@@ -65,30 +69,39 @@ func SecuredPorts(cfg Cfg, l Layout, uplink string, notes *[]string) map[string]
 	return out
 }
 
-// EdgePorts is {netdev: auto, enabled or disabled} (switch.port.N.stp.edge): auto for a port the config has nothing on.
+// EdgePorts is {bridge port: auto, enabled or disabled} (switch.port.N.stp.edge): auto for a port the config has nothing on.
 func EdgePorts(cfg Cfg, l Layout) map[string]string {
 	out := map[string]string{}
+	lags := lagOf(LAGs(cfg, l, new([]string)))
 	for idx := 1; idx <= l.NumPorts(); idx++ {
+		dev := bridgePort(idx, l, lags)
+		if dev == "" {
+			continue
+		}
 		edge := cfg.port(idx).Keys["stp.edge"]
 		if edge != "enabled" && edge != "disabled" {
 			edge = "auto"
 		}
-		out[l.Netdev(idx)] = edge
+		out[dev] = edge
 	}
 	return out
 }
 
 // GuardedPorts is the ports with BPDU guard (switch.port.N.stp.bpdu_guard=enabled) that are not disabled. The uplink is
 // never one: the switch above it sends BPDUs.
-func GuardedPorts(cfg Cfg, l Layout, uplink string, notes *[]string) []string {
+func GuardedPorts(cfg Cfg, l Layout, uplinks []string, notes *[]string) []string {
 	var out []string
 	for idx := 1; idx <= l.NumPorts(); idx++ {
 		p := cfg.port(idx)
 		if p.Keys["stp.bpdu_guard"] != "enabled" || p.Keys["status"] == "disabled" {
 			continue
 		}
-		if l.Netdev(idx) == uplink {
-			*notes = append(*notes, fmt.Sprintf("port %d: BPDU guard not possible on the uplink", idx))
+		if p.Keys["opmode"] == "aggregate" && cfg.LAG {
+			*notes = append(*notes, fmt.Sprintf("port %d: BPDU guard not possible in an aggregation", idx))
+			continue
+		}
+		if slices.Contains(uplinks, l.Netdev(idx)) {
+			*notes = append(*notes, fmt.Sprintf("port %d: BPDU guard not possible on an uplink", idx))
 			continue
 		}
 		out = append(out, l.Netdev(idx))

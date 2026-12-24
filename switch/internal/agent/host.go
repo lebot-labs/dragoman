@@ -14,11 +14,15 @@ import (
 
 // Host is what the agent changes on the switch. OpenWrt is the real one; tests use a model.
 type Host interface {
-	ShowNetwork() (string, error) // uci -q show network
-	Batch(batch string) error     // uci batch, the lines on stdin (changes are staged, not yet committed)
-	Commit() error                // uci commit network
-	Revert() error                // uci revert network: drops what is staged
-	ReloadNetwork() error         // /etc/init.d/network reload, in a session of its own
+	ShowNetwork() (string, error)                   // uci -q show network
+	Batch(batch string) error                       // uci batch, the lines on stdin (changes are staged, not yet committed)
+	Commit() error                                  // uci commit network
+	Revert() error                                  // uci revert network: drops what is staged
+	Staged() (bool, error)                          // whether uci has network changes that are not committed
+	ReloadNetwork() error                           // /etc/init.d/network reload, in a session of its own
+	HostRoutes() (map[bridge.HostRoute]bool, error) // the agent's own, and whether the chip has them
+	SetHostRoute(r bridge.HostRoute, on bool) error
+	RestartNetwork() error        // the same with restart: a reload leaves a new bonding device without its members
 	ReadNetwork() ([]byte, error) // /etc/config/network
 	WriteNetwork(text []byte) error
 	TC(args ...string) error             // tc, for what netifd cannot express (openwrt.TCRules)
@@ -29,6 +33,7 @@ type Host interface {
 	Locked() (map[string]bool, error)
 	AddStatic(netdev, mac string, vlan int) error
 	DelStatic(netdev, mac string, vlan int) error
+	ConfigHost
 }
 
 // OpenWrt runs uci and the init scripts.
@@ -91,6 +96,13 @@ func (OpenWrt) SetEdge(netdev, edge string) error {
 	return err
 }
 
+// SetAuthorized tells netifd whether a port with `option auth '1'` may have its VLANs. Netifd takes them again when the link
+// goes down, and does not give them after a boot.
+func (OpenWrt) SetAuthorized(netdev string, on bool) error {
+	_, err := run("", "ubus", "-t", "5", "call", "network.device", "set_state", fmt.Sprintf(`{"name":%q,"auth_status":%t}`, netdev, on))
+	return err
+}
+
 func (OpenWrt) Batch(batch string) error {
 	_, err := run(batch, "uci", "batch")
 	return err
@@ -106,14 +118,26 @@ func (OpenWrt) Revert() error {
 	return err
 }
 
+func (OpenWrt) Staged() (bool, error) {
+	out, err := run("", "uci", "-q", "changes", "network")
+	return strings.TrimSpace(out) != "", err
+}
+
 // reloadWait is how long the agent waits for the reload script before it goes on without it.
 const reloadWait = 60 * time.Second
 
-// ReloadNetwork runs the network reload in a session of its own, so whatever the reload does to the agent's
+// networkScript runs the network reload or restart in a session of its own, so whatever the reload does to the agent's
 // process group cannot stop it, and waits for it at most reloadWait. netifd applies the change after the script has
 // returned; the agent's probation (rollback) covers that.
 func (OpenWrt) ReloadNetwork() error {
-	cmd := exec.Command("/etc/init.d/network", "reload")
+	return startAlone(exec.Command("/etc/init.d/network", "reload"), "network reload")
+}
+
+func (OpenWrt) RestartNetwork() error {
+	return startAlone(exec.Command("/etc/init.d/network", "restart"), "network restart")
+}
+
+func startAlone(cmd *exec.Cmd, name string) error {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		return err
@@ -124,7 +148,7 @@ func (OpenWrt) ReloadNetwork() error {
 	case err := <-done:
 		return err
 	case <-time.After(reloadWait):
-		return fmt.Errorf("network reload still running after %s; not waiting for it", reloadWait)
+		return fmt.Errorf("%s still running after %s; not waiting for it", name, reloadWait)
 	}
 }
 

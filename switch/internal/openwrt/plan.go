@@ -34,10 +34,41 @@ type Plan struct {
 	Stale     []string  // agent sections deleted that the config no longer has
 	Changed   []string  // agent sections written whose content differs from the switch's
 	Batch     string    // `uci batch` text; empty when nothing changes
+
+	Others []ConfigPlan // the other configs that change (routing)
 }
 
 // Empty says the switch already has the controller's config.
-func (p Plan) Empty() bool { return p.Batch == "" }
+func (p Plan) Empty() bool { return p.Batch == "" && len(p.Others) == 0 }
+
+// AllBatches is the `uci batch` text of every config that changes.
+func (p Plan) AllBatches() string {
+	out := p.Batch
+	for _, o := range p.Others {
+		out += o.Batch
+	}
+	return out
+}
+
+// AllChanged is the sections written, those of other configs than network with the config's name.
+func (p Plan) AllChanged() []string {
+	out := slices.Clone(p.Changed)
+	for _, o := range p.Others {
+		out = append(out, o.Changed...)
+	}
+	return out
+}
+
+// Routed is the netdevs of the networks the switch will route.
+func (p Plan) Routed() []string {
+	var out []string
+	for _, s := range p.Sections {
+		if strings.HasPrefix(s.Name, RoutedDevicePrefix) {
+			out = append(out, s.Get("name")...)
+		}
+	}
+	return out
+}
 
 // MakePlan compares the rendered sections with the switch's config. It refuses (error, nothing to apply) when a
 // section that is not the agent's would clash with one of the agent's (a device of the same name, a VLAN on the
@@ -131,6 +162,11 @@ func carry(s Section, sources []string, cur Show) Section {
 			}
 		}
 	}
+	// A port that waited for 802.1X is told that it does not any more: netifd keeps an `auth '1'` it has once read when the
+	// option is gone, and takes the port's VLANs away the next time its link goes down.
+	if have := cur.Sections[s.Name]; have != nil && s.Type == "device" && have.Get("auth") != "" && s.Get("auth") == nil {
+		s.Options = append(s.Options, Option{Key: "auth", Values: []string{"0"}})
+	}
 	return s
 }
 
@@ -168,7 +204,11 @@ func ManagementProblem(sections []Section, cur Show, uplink string) string {
 		return fmt.Sprintf("network.%s.device is %q, not %s.<vlan id>; the management VLAN is unknown", ManagementInterface, dev, BridgeDevice)
 	}
 	var vlan *Section
+	port := uplink // the bridge port the uplink is, or is a member of
 	for i, s := range sections {
+		if slices.Equal(s.Get("type"), []string{"bonding"}) && slices.Contains(s.Get("ports"), uplink) {
+			port = s.Get("name")[0]
+		}
 		if s.Type == "bridge-vlan" && slices.Equal(s.Get("vlan"), []string{strconv.Itoa(vid)}) {
 			vlan = &sections[i]
 		}
@@ -179,7 +219,7 @@ func ManagementProblem(sections []Section, cur Show, uplink string) string {
 	if vlan == nil {
 		return fmt.Sprintf("the config has no VLAN %d, the management VLAN (network.%s on %s)", vid, ManagementInterface, dev)
 	}
-	if !slices.ContainsFunc(vlan.Get("ports"), func(p string) bool { return strings.HasPrefix(p, uplink+":") }) {
+	if !slices.ContainsFunc(vlan.Get("ports"), func(p string) bool { return strings.HasPrefix(p, port+":") }) {
 		return fmt.Sprintf("the config leaves the uplink port %s out of VLAN %d, the management VLAN", uplink, vid)
 	}
 	return ""

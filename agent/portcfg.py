@@ -122,6 +122,20 @@ def limit(want, features, notes):
     return want if "igmp-snooping" in features else want._replace(igmp=None)
 
 
+def as_said(want, live, text, notes):
+    """`want` with the switch's own VLANs or spanning-tree settings on each port where the system_cfg `text` says
+    nothing about them, each noted: silence is no difference."""
+    fields = []
+    if not want.vlans:
+        fields += ["native", "tagged"]
+        notes.append("the controller's config names no VLANs, so the switch's are not compared")
+    if not re.search(r"^\s*switch\.(port\.[0-9]+\.)?stp\.", text, re.M):
+        fields += ["edge", "guard", "stp"]
+        notes.append("the controller's config says nothing about spanning tree, so it is not compared")
+    return want._replace(ports={i: p._replace(**{f: getattr(live.ports[i], f) for f in fields}) if i in live.ports else p
+                                for i, p in want.ports.items()})
+
+
 def _vlans(value):
     return value if value == ALL else ",".join(map(str, sorted(value))) or "none"
 
@@ -159,6 +173,27 @@ def diff(want, live):
             else:
                 out.append((idx, f"{field} {a}, wanted {b}", off))
     return out
+
+
+def port_numbers(spec):
+    """The ports in "1,3-5" as a frozenset of numbers. Raises ValueError for anything else."""
+    out = set()
+    for part in spec.split(",") if spec else ():
+        m = re.fullmatch(r"([0-9]{1,2})(?:-([0-9]{1,2}))?", part)
+        lo, hi = (int(m[1]), int(m[2] or m[1])) if m else (0, 0)
+        if not 1 <= lo <= hi:
+            raise ValueError("must be port numbers from 1, like 3,5-7")
+        out.update(range(lo, hi + 1))
+    return frozenset(out)
+
+
+def protected(want, live, ports, setting):
+    """What a push of `want` would change on `ports`, which `setting` says the agent must never change, in words."""
+    changes = {}
+    for idx, words, _ in diff(want, live):
+        if idx in ports:
+            changes.setdefault(idx, []).append(words)
+    return [f"port {i} is in {setting} and would change ({'; '.join(w)})" for i, w in sorted(changes.items())]
 
 
 def seed_state(port, features=()):

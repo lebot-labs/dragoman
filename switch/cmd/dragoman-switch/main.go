@@ -16,6 +16,7 @@ import (
 	"github.com/wmcparla/dragoman/switch/internal/agent"
 	"github.com/wmcparla/dragoman/switch/internal/config"
 	"github.com/wmcparla/dragoman/switch/internal/detect"
+	"github.com/wmcparla/dragoman/switch/internal/dot1x"
 	"github.com/wmcparla/dragoman/switch/internal/lldp"
 	"github.com/wmcparla/dragoman/switch/internal/loopguard"
 	"github.com/wmcparla/dragoman/switch/internal/openwrt"
@@ -82,6 +83,9 @@ func main() {
 			}
 		}
 	}
+	if cfg.Backup != "" {
+		layout.Solo = cfg.Uplinks()
+	}
 	features := findFeatures(cfg, layout, chip, host, tel, logger)
 	nb := lldpService(cfg, layout, tel, logger)
 	a, err := agent.New(cfg, layout, features, host, tel, nb, state, logger)
@@ -98,6 +102,11 @@ func main() {
 		mac, _ := net.ParseMAC(cfg.MAC) // checked by config.Load
 		loops := &loopguard.Service{MAC: mac, Links: loopguard.Kernel{}, Log: logger}
 		a.Loops = loops
+		if cfg.Backup != "" {
+			backup := &loopguard.Backup{Main: cfg.Uplink, Port: cfg.Backup, Links: loopguard.Kernel{}, Forwarding: loopguard.PortForwards, Log: logger}
+			a.Backup = backup
+			go backup.Run(ctx)
+		}
 		go func() {
 			defer close(loopsDone)
 			if err := loops.Run(ctx); err != nil {
@@ -106,6 +115,19 @@ func main() {
 		}()
 	} else {
 		close(loopsDone)
+	}
+	dot1xDone := make(chan struct{})
+	if cfg.Apply && features.Dot1X {
+		mac, _ := net.ParseMAC(cfg.MAC)
+		auth := &dot1x.Service{MAC: dot1x.ParseMAC(mac), Name: nb.Local.SystemName, Bridge: host.Netlink, Wire: &dot1x.Sockets{},
+			Gate: host.SetAuthorized, Old: tel.FDB, Changes: host.Changes, Log: logger}
+		a.Dot1X = auth
+		go func() {
+			defer close(dot1xDone)
+			auth.Run(ctx)
+		}()
+	} else {
+		close(dot1xDone)
 	}
 	lldpDone := make(chan struct{})
 	go func() {
@@ -116,7 +138,7 @@ func main() {
 	}()
 	a.Run(ctx)
 	late := time.After(3 * time.Second)
-	for _, done := range []chan struct{}{lldpDone, loopsDone} { // the goodbye frames and the shut ports, then exit
+	for _, done := range []chan struct{}{lldpDone, loopsDone, dot1xDone} { // the goodbye frames and the shut ports, then exit
 		select {
 		case <-done:
 		case <-late:

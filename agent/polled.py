@@ -70,6 +70,15 @@ class PolledBackend(Backend, abc.ABC):
         over a new connection and runs it; False when it refused or went back to its old config; None when the push
         broke off."""
 
+    def refused(self, want, live):
+        """Why push() would not send `want`, in words; empty when it would. A dry run logs it."""
+        return []
+
+    def unsettled(self):
+        """Whether the switch may still undo an earlier change by itself. Until it has, or has not, its config says
+        nothing: compared now, a change about to be undone would be reported as applied."""
+        return False
+
     def fit(self, want, notes):
         """`want` with what this switch cannot do replaced by what it does instead, each with a note."""
         return want
@@ -137,6 +146,12 @@ class PolledBackend(Backend, abc.ABC):
         return None
 
     # --- write side ---------------------------------------------------------------------------------------------
+    def forgotten(self):
+        self._cfg, self._said = None, None
+
+    def adopt_guard(self, login, url=None):
+        return self.first.refusal(login, url, f"{self.label.upper()}_APPLY") if self.apply_enabled else None
+
     def adopted(self):
         self._cfg, self._said = None, None
         self.first.adopted()
@@ -150,6 +165,11 @@ class PolledBackend(Backend, abc.ABC):
     def _reconcile(self, drift=False):
         self._check_t = time.time()
         try:
+            if self.apply_enabled and self.unsettled():
+                if self._said != "unsettled":
+                    log.info("translator: %s has an earlier change to undo first; later", self.host)
+                self._said = "unsettled"
+                return None
             live = self.read_config()   # first: a backend may learn its ports from the switch (SNMP_PORTS=auto)
         except ERRORS as exc:
             if str(exc) != self._said:   # once, not every minute
@@ -159,7 +179,10 @@ class PolledBackend(Backend, abc.ABC):
         want, notes = portcfg.parse(self._cfg, len(self.ports))
         want = self.fit(portcfg.limit(want, self.features, notes), notes)
         found = portcfg.diff(want, live)
-        words = [f"{'port ' + str(w) if isinstance(w, int) else w}: {t}" for w, t, _ in found]
+        shown = found
+        if self.read_only:   # it claims neither VLANs nor spanning tree, so the controller may say nothing about them
+            shown = portcfg.diff(portcfg.as_said(want, live, self._cfg, notes), live)
+        words = [f"{'port ' + str(w) if isinstance(w, int) else w}: {t}" for w, t, _ in shown]
         news = (words, notes) != self._said
         self._said = (words, notes)
         if news:
@@ -167,6 +190,7 @@ class PolledBackend(Backend, abc.ABC):
                 log.info("translator: %s", n)
         if self.first.held:
             if self.read_only:
+                # `found`, not `shown`: the switch's settings are still written into the controller
                 self._hold([f for f in found if not f[2]], live, words if news else [])
                 return True   # nothing will ever be sent: holding would show the switch as Provisioning for good
             if any(not harmless for *_, harmless in found):
@@ -185,6 +209,9 @@ class PolledBackend(Backend, abc.ABC):
         if not self.apply_enabled:
             if news:
                 log.info("translator: dry run, nothing sent to %s", self.host)
+                no = self.refused(want, live)
+                if no:
+                    log.info("translator: dry run: this config would be REFUSED: %s", "; ".join(no))
             return True
         if drift and time.time() - self._repair_t < REPAIR_EVERY:
             return True
@@ -207,7 +234,8 @@ class PolledBackend(Backend, abc.ABC):
                 log.info("first push: %s", w)
             if not self.seeder:
                 log.info("first push: set these in the controller to match the switch, or set CONTROLLER_URL to have "
-                         "the agent do it, or FIRST_PUSH=apply to let the controller's config through")
+                         "the agent do it%s", "" if self.read_only else
+                         ", or FIRST_PUSH=apply to let the controller's config through")
         if self.seeder:
             ports = {i: portcfg.seed_state(live.ports[i], self.features) for i, _, harmless in found
                      if not harmless and i in live.ports}

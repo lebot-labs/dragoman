@@ -1,11 +1,13 @@
 """The MikroTik backend (agent/routeros.py, docs/routeros.md). The answers have the shape a RouterOS 7.25.3 CHR gave;
 FakeSwitch keeps its state the way RouterOS does, rollback scheduler included."""
+import contextlib
 import http.server
 import os
 import re
 import ssl
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -161,6 +163,65 @@ class RouterOSTest(unittest.TestCase):
         with mock.patch.object(portcfg, "diff", side_effect=[[(1, "x", False)]] + [[(1, "x", False)]] * 99):
             self.assertIs(self.b.apply(cfg()), False)
         self.assertGreaterEqual(self.clock, self.b.rollback)
+
+    def slow(self, seconds):
+        """Every write takes so long; the switch's own rollback is noted when it would run."""
+        def call(method, path, body=None, real=self.sw.__call__):
+            if method in ("PUT", "PATCH", "DELETE") and "scheduler" not in path:
+                self.clock += seconds
+                self.late |= self.clock >= self.b.rollback
+            return real(method, path, body)
+        self.late = False
+        self.b.rest = mock.Mock(side_effect=call, timeout=20)
+
+    def test_nothing_is_written_after_the_switch_undid_it(self):
+        self.slow(12)
+        change = {i: {"name": f"n{i}", "pvid": 20, "status": "disabled"} for i in (1, 2, 3)}
+        with self.assertLogs(level="INFO") as said:
+            self.assertIs(self.b.apply(cfg(change)), False)
+        self.assertFalse(self.late)
+        self.assertEqual(len(self.sw.scripts), 1)   # put back at once
+        self.assertIn("Raise ROUTEROS_ROLLBACK", "\n".join(said.output))
+
+    def test_a_lost_answer_does_not_hide_a_lost_vlan(self):
+        """An entry for several VLANs is written again one by one; the one for a port outside ROUTEROS_PORTS is lost."""
+        self.sw.menus["/interface/bridge/vlan"].append(
+            {".id": "*1", "bridge": "bridge", "vlan-ids": "20,99", "tagged": "sfp9", "untagged": ""})
+
+        def call(method, path, body=None, real=self.sw.__call__):
+            if method == "PUT" and body.get("vlan-ids") == "99":
+                raise TimeoutError("timed out")
+            return real(method, path, body)
+        self.b.rest = mock.Mock(side_effect=call, timeout=20)
+        self.assertIs(self.b.apply(cfg()), False)
+        self.assertFalse([c for c in self.sw.calls if c[0] == "DELETE" and "scheduler" in c[1]])   # left armed
+
+    def test_an_answer_lost_on_the_last_change_is_no_reason_to_undo(self):
+        def call(method, path, body=None, real=self.sw.__call__):
+            out = real(method, path, body)
+            if method == "PUT" and "vlan" in path and body["vlan-ids"] == "30":
+                raise TimeoutError("timed out")
+            return out
+        self.b.rest = mock.Mock(side_effect=call, timeout=20)
+        self.assertIs(self.b.apply(cfg()), True)
+
+    def test_a_change_the_switch_may_undo_is_not_taken_for_applied(self):
+        self.b.apply(cfg())
+        self.sw.menus["/system/scheduler"].append({".id": "*1", "name": routeros.ROLLBACK})
+        self.assertIsNone(self.b.apply(cfg()))   # it runs just this config, for now
+
+    def test_a_comment_unifi_cannot_hold_is_left_alone(self):
+        self.sw.menus["/interface"][1]["comment"] = "uplink; core"
+        self.assertIs(self.b.apply(cfg({2: {"name": "uplink core", "pvid": 20}})), True)
+        self.assertEqual(self.sw.menus["/interface"][1]["comment"], "uplink; core")
+
+    def test_a_forgotten_switch_is_not_repaired(self):
+        self.b.apply(cfg({2: {"name": "PC"}}))
+        self.b.forgotten()
+        self.sw.menus["/interface"][1]["comment"] = "mine"
+        with mock.patch.object(routeros.polled, "CHECK_EVERY", 0), mock.patch.object(routeros.polled, "REPAIR_EVERY", 0):
+            self.b.tick()
+        self.assertEqual(self.sw.menus["/interface"][1]["comment"], "mine")
 
     def test_other_members_of_a_vlan_stay(self):
         self.sw.menus["/interface/bridge/vlan"] += [
@@ -336,6 +397,11 @@ class RouterOSTest(unittest.TestCase):
         n = len(self.sw.calls)
         self.b.power_cycle(2)
         self.assertEqual(len(self.sw.calls), n)
+        self.b.uplink = 1
+        self.b._poe[1]["poe-out"] = "auto-on"
+        self.sw.calls.clear()
+        self.assertIs(self.b.apply(cfg({1: {"poe": "shutdown"}, 2: {"poe": "shutdown"}})), True)
+        self.assertFalse([c for c in self.writes() if "poe" in c[1]])
 
 
 class ReadOnlyTest(unittest.TestCase):
@@ -455,6 +521,8 @@ class SwitchHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         SwitchHandler.seen.append(self.headers.get("Authorization"))
+        if self.path == "/rest/slow":
+            time.sleep(0.5)
         if self.path == "/rest/drop":
             self.close_connection = True
             return
@@ -512,6 +580,15 @@ class RestTest(unittest.TestCase):
                 self.rest("GET", "/drop")
             self.assertEqual(self.rest("GET", "/x"), {"ok": "true"})
         self.assertEqual(SwitchHandler.connections, 2)
+
+    def test_the_timeout_can_change_between_requests(self):
+        for shared in (False, True):   # a change to the switch gets no longer than its rollback leaves (push())
+            with self.subTest(shared=shared), self.rest if shared else contextlib.nullcontext():
+                self.rest.timeout = routeros.TIMEOUT
+                self.assertEqual(self.rest("GET", "/slow"), {"ok": "true"})
+                self.rest.timeout = 0.1
+                with self.assertRaises(TimeoutError):
+                    self.rest("GET", "/slow")
 
     def test_another_certificate_never_gets_the_password(self):
         with self.rest:
