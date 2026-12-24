@@ -46,6 +46,23 @@ what it would change and changes nothing. Set `1` once that is what you expect.
 After an adoption the controller's first config is held until it matches the switch, and with `CONTROLLER_URL` set the
 agent writes the switch's port settings into the controller so that it does (`docs/seed.md`).
 
+The port list takes a range on the last number of a name. The four lanes of a QSFP+ cage are `qsfpplus1-1-4`; one lane
+alone cannot be named, since `qsfpplus1-1` reads as a range.
+
+## Read-only
+
+`ROUTEROS_READ_ONLY=1` shows the switch in the controller and never changes it: ports, traffic, clients, spanning tree and
+its place in the topology. Every request that is not a read is refused inside the agent, the controller is offered no
+switch feature, and the config it sends is ignored, so a port setting made there has no effect. VLAN filtering may be off,
+and bonds made by hand are shown as aggregations: name their ports in `ROUTEROS_PORTS`, not the bond.
+
+Give the login a group that cannot write, so that the switch refuses a change too:
+
+    /user/group/add name=dragoman policy=read,test,api,rest-api
+
+`ROUTEROS_READ_EVERY=30` reads the switch every 30 seconds in place of before every inform. Each reading is about ten HTTPS
+requests, which a small switch's CPU notices.
+
 ## What it sets
 
 | UniFi | RouterOS |
@@ -86,7 +103,7 @@ UniFi's aggregation becomes a bond in LACP mode. Its ports leave the bridge and 
 spanning-tree settings UniFi keeps on the lowest port. Set up the other end too: until it speaks LACP, only one link
 of the bond carries traffic. The controller shows which links are bundled. Dissolving it puts the ports back.
 
-A bond made by hand is never changed. To manage one, put its name in `ROUTEROS_PORTS` in place of its ports.
+A bond made by hand is never changed, and shown as an aggregation only with `ROUTEROS_READ_ONLY=1`. To manage one, put its name in `ROUTEROS_PORTS` in place of its ports.
 
 ## PoE
 
@@ -120,6 +137,12 @@ back, at most every ten minutes.
 
 The switch's certificate is pinned on the first connection, and a different one is refused before the password is sent.
 After replacing the certificate, start the agent once with `ROUTEROS_REPIN=1`.
+
+## Neighbours
+
+RouterOS names a neighbour by the MAC its LLDP frames come from. On UniFi switches that is one above the MAC the controller
+knows them by (seen on a USW Aggregation and a US-8), and the topology would not link them. So when the switch has also
+learned the MAC one below, the agent reports that one.
 
 ## Proven, and not
 

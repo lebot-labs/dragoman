@@ -9,6 +9,9 @@
            first: unless the agent reads its config back over a new connection and removes the entry, the switch puts
            the old settings back by itself (ROUTEROS_ROLLBACK seconds)
 
+  read-only  with ROUTEROS_READ_ONLY=1 none of the writes: ReadOnly lets no request through that could change the switch,
+           the controller is offered no feature, and its config is taken without being looked at
+
 Only what is on ROUTEROS_PORTS is changed: other bridge ports, and the bridge's own place in a VLAN (how the switch is
 managed in band), stay as they are. The password goes over HTTPS only, to the pinned certificate (pin.py).
 """
@@ -68,6 +71,19 @@ class Rest:
         return json.loads(raw) if raw.strip() else None
 
 
+class ReadOnly:
+    """A Rest that refuses, before anything is sent, every request but a read: GET, and the POSTs that are RouterOS's way
+    to ask for a monitor command's answer."""
+
+    def __init__(self, rest):
+        self.rest = rest
+
+    def __call__(self, method, path, body=None):
+        if method != "GET" and not (method == "POST" and path.endswith("/monitor")):
+            raise Refused(f"{method} {path}: not sent (ROUTEROS_READ_ONLY=1)")
+        return self.rest(method, path, body)
+
+
 # --- values --------------------------------------------------------------------------------------------------------
 
 def yes(value):
@@ -97,6 +113,14 @@ def mbps(rate):
     """"1Gbps", "2.5Gbps", "100Mbps" in Mbit/s; 0 when the port reports none."""
     m = re.fullmatch(r"([0-9.]+)([MG])bps", rate or "")
     return int(float(m[1]) * (1000 if m[2] == "G" else 1)) if m else 0
+
+
+def lag_numbers(bonds):
+    """{bond name: UniFi's number for it}: the agent's own carry it in their name, one made by hand takes a free one."""
+    out = {b["name"]: int(b["name"][len(LAG):]) for b in bonds if b["name"].startswith(LAG)}
+    for name in sorted(b["name"] for b in bonds if b["name"] not in out):
+        out[name] = next(n for n in range(1, len(bonds) + 1) if n not in out.values())
+    return out
 
 
 def quote(value):
@@ -304,7 +328,7 @@ def restore(raw, ports, new=()):
 # --- the port table ------------------------------------------------------------------------------------------------
 
 def table(ports, interfaces, links, stp, hosts, bonds=(), members=()):
-    """`bonds` is /interface/bonding/monitor of the agent's bonds with their `name` and `slaves`, `members` the bridge
+    """`bonds` is /interface/bonding/monitor of the bonds to show with their `name` and `slaves`, `members` the bridge
     ports (a port BPDU guard closed says so there)."""
     bond_of = {m: b["name"] for b in bonds for m in names(b.get("slaves"))}
     first = {b["name"]: min((n for n in ports if n in names(b.get("slaves"))), key=ports.index, default=None) for b in bonds}
@@ -339,21 +363,34 @@ def table(ports, interfaces, links, stp, hosts, bonds=(), members=()):
         if reason:
             rows[-1].update(error_disabled=True, error_disabled_reason=reason)
     number = {n: i for i, n in enumerate(ports, start=1)}
-    lags = {int(b["name"][len(LAG):]): b for b in bonds}
+    lag_of = lag_numbers(bonds)
+    lags = {lag_of[b["name"]]: b for b in bonds}
     return annotate(rows, {k: [number[m] for m in names(b.get("slaves")) if m in number] for k, b in lags.items()},
                     {k: {"bundled": {number[m] for m in names(b.get("active-ports")) if m in number},
                          "partner": b.get("lacp-partner-system-id")} for k, b in lags.items()})
 
 
-def neighbours(entries, ports):
-    """The inform's lldp_table from /ip/neighbor (MNDP and CDP neighbours are not LLDP and are left out)."""
+def device_mac(mac, known):
+    """The MAC a neighbour goes by. RouterOS gives the one its LLDP frames come from, which on UniFi switches is one above
+    the device's own; the controller links devices by their own. `known` is the switch's learned MACs, upper case: the
+    MAC one below counts only when the switch has seen it."""
+    mac = mac.upper()
+    below = f"{(int(mac.replace(':', ''), 16) - 1) % (1 << 48):012X}"
+    below = ":".join(below[i:i + 2] for i in range(0, 12, 2))
+    return below if below in known else mac
+
+
+def neighbours(entries, ports, hosts=()):
+    """The inform's lldp_table from /ip/neighbor (MNDP and CDP neighbours are not LLDP and are left out). `hosts` is the
+    bridge's MAC table."""
+    known = {h["mac-address"].upper() for h in hosts if h.get("mac-address") and not yes(h.get("local"))}
     out = []
     for n in entries:
         name = next((p for p in (n.get("interface") or "").split(",") if p in ports), None)
         if name is None or "lldp" not in (n.get("discovered-by") or "") or not n.get("mac-address"):
             continue
         idx = ports.index(name) + 1
-        out.append({"chassis_id": n["mac-address"].upper(), "is_wired": True, "local_port_idx": idx,
+        out.append({"chassis_id": device_mac(n["mac-address"], known), "is_wired": True, "local_port_idx": idx,
                     "local_port_name": f"Port {idx}", "port_id": n.get("interface-name", ""), "port_descr": ""})
     return out
 
@@ -366,15 +403,19 @@ class RouterOSBackend(PolledBackend):
     optional = frozenset({"igmp-snooping"})
 
     def __init__(self, state_dir, mac=None):
+        self.read_only = os.environ.get("ROUTEROS_READ_ONLY", "0") == "1"
+        self.read_every = int(os.environ.get("ROUTEROS_READ_EVERY", "0"))
         super().__init__(state_dir, mac, os.environ["ROUTEROS_HOST"], portcfg.expand_ports(os.environ["ROUTEROS_PORTS"]),
-                         int(os.environ.get("ROUTEROS_UPLINK", "0") or 0), os.environ.get("ROUTEROS_APPLY", "0") == "1",
+                         int(os.environ.get("ROUTEROS_UPLINK", "0") or 0), os.environ.get("ROUTEROS_APPLY", "0") == "1" and not self.read_only,
                          os.environ.get("ROUTEROS_REPIN", "0") == "1", "ROUTEROS_REPIN")
         self.bridge = os.environ.get("ROUTEROS_BRIDGE", "bridge")
         self.rollback = int(os.environ.get("ROUTEROS_ROLLBACK", "60"))
         self.rest = Rest(self.host, int(os.environ.get("ROUTEROS_PORT", "443")), os.environ["ROUTEROS_USER"],
                          os.environ["ROUTEROS_PW"], self.pins)
+        if self.read_only:
+            self.rest, self.features = ReadOnly(self.rest), frozenset()
         self.limits["max_aggregate_sessions"] = len(self.ports) // 2
-        self.allow_reboot = os.environ.get("ROUTEROS_ALLOW_REBOOT", "0") == "1"
+        self.allow_reboot = os.environ.get("ROUTEROS_ALLOW_REBOOT", "0") == "1" and not self.read_only
         self.poe = int(os.environ.get("ROUTEROS_POE", "0") or 0)   # the budget in watts; 0: PoE left alone
         self._raw, self._poe = None, {}
 
@@ -388,7 +429,9 @@ class RouterOSBackend(PolledBackend):
         loops = {e["name"]: e.get("loop-protect-status") for e in self.rest("GET", "/interface/ethernet")}
         for i in interfaces:
             i["loop-protect-status"] = loops.get(i["name"])
-        bonds = [b for b in self.rest("GET", "/interface/bonding") if b["name"].startswith(LAG)]
+        # A bond made by hand is only shown when nothing is written: the write side knows the agent's own alone.
+        bonds = [b for b in self.rest("GET", "/interface/bonding") if b["name"].startswith(LAG) or
+                 self.read_only and b.get("mode") == "802.3ad" and names(b.get("slaves")) & set(self.ports)]
         for b in bonds:
             b.update((self.rest("POST", "/interface/bonding/monitor", {".id": b[".id"], "once": ""}) or [{}])[0])
         in_bridge = self.rest("GET", "/interface/bridge/port")
@@ -397,12 +440,12 @@ class RouterOSBackend(PolledBackend):
         self._poe = self._read_poe(ids) if self.poe else {}
         stp = self.rest("POST", "/interface/bridge/port/monitor", {".id": ",".join(members), "once": ""}) \
             if members else []
-        rows = table(self.ports, interfaces, links, stp, self.rest("GET", "/interface/bridge/host"), bonds,
-                     in_bridge)
+        hosts = self.rest("GET", "/interface/bridge/host")
+        rows = table(self.ports, interfaces, links, stp, hosts, bonds, in_bridge)
         r = self.rest("GET", "/system/resource")
         system = {"uptime": seconds(r.get("uptime")), "cpu": r.get("cpu-load"), "mem_total": int(r["total-memory"]),
                   "mem_used": int(r["total-memory"]) - int(r["free-memory"])}
-        return rows, system, neighbours(self.rest("GET", "/ip/neighbor"), self.ports), self._temperature()
+        return rows, system, neighbours(self.rest("GET", "/ip/neighbor"), self.ports, hosts), self._temperature()
 
     def _temperature(self):
         try:
@@ -410,7 +453,7 @@ class RouterOSBackend(PolledBackend):
         except Refused:
             return {}
         for h in health if isinstance(health, list) else []:   # a virtual RouterOS answers an object with no sensor
-            if h.get("name") in ("temperature", "board-temperature1", "cpu-temperature"):
+            if h.get("name") in ("temperature", "board-temperature1", "cpu-temperature", "switch-temperature"):
                 try:
                     return {"has_temperature": True, "general_temperature": int(float(h["value"]))}
                 except (KeyError, ValueError):
@@ -449,6 +492,14 @@ class RouterOSBackend(PolledBackend):
         return want._replace(ports={i: p._replace(stp=True) for i, p in want.ports.items()})
 
     # --- write --------------------------------------------------------------------------------------------------
+    def adopted(self):
+        if not self.read_only:   # nothing will be applied, so there is no first push to hold
+            super().adopted()
+
+    def _reconcile(self, drift=False):
+        # Read-only: the config counts as taken, or the controller would show the switch as Provisioning for good.
+        return True if self.read_only else super()._reconcile(drift)
+
     def _armed(self):
         return [s for s in self.rest("GET", "/system/scheduler") if s.get("name") == ROLLBACK]
 
