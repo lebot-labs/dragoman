@@ -39,6 +39,8 @@ class FakeSwitch:
         }
         self.calls, self.refuse, self.n, self.scripts = [], None, 0, []
         self.shared, self.on_shared = False, []
+        self.root = {"root-bridge": "false", "bridge-id": "0x8000.02:00:00:00:00:1E",
+                     "root-bridge-id": "0x1000.02:00:00:00:00:EE"}
 
     def __enter__(self):
         self.shared = True
@@ -58,6 +60,8 @@ class FakeSwitch:
             return {"ret": ""}
         if path == "/interface/bonding/monitor":
             return [{"active-ports": "ether2,ether3", "lacp-partner-system-id": "02:00:00:00:00:EE"}]
+        if path == "/interface/bridge/monitor":
+            return [self.root]
         if path == "/interface/ethernet/poe/monitor":
             return [{"name": "ether1", "poe-out": "auto-on", "poe-out-status": "powered-on", "poe-out-voltage": "53.1V",
                      "poe-out-current": "120mA", "poe-out-power": "6.3W"},
@@ -415,6 +419,18 @@ class ReadOnlyTest(unittest.TestCase):
         self.b.tick()
         self.assertEqual((set(self.sw.on_shared), self.sw.shared), ({True}, False))
         self.assertEqual(self.pauses, [routeros.PAUSE] * len(self.sw.calls))
+
+    def test_the_spanning_trees_root(self):
+        def seen():
+            self.b._read_t = 0
+            self.b.tick()
+            return {k: v for k, v in self.b.environment().items() if k in ("root_switch", "stp_priority")}
+        self.assertEqual(seen(), {"root_switch": "02:00:00:00:00:ee", "stp_priority": 32768})
+        self.sw.root = {"root-bridge": "true", "bridge-id": "0x1000.02:00:00:00:00:1E",
+                        "root-bridge-id": "0x1000.02:00:00:00:00:1E"}
+        self.assertEqual(seen(), {"stp_priority": 4096})   # the agent's own MAC stays
+        self.sw.root = {"state": "enabled"}                # protocol-mode=none
+        self.assertEqual(seen(), {})
 
     def test_without_an_interval_there_is_no_pause(self):
         self.b.read_every = 0
