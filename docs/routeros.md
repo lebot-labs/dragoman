@@ -60,8 +60,9 @@ Give the login a group that cannot write, so that the switch refuses a change to
 
     /user/group/add name=dragoman policy=read,test,api,rest-api
 
-`ROUTEROS_READ_EVERY=30` reads the switch every 30 seconds in place of before every inform. Each reading is about ten HTTPS
-requests, which a small switch's CPU notices.
+`ROUTEROS_READ_EVERY=30` reads the switch every 30 seconds in place of before every inform, for a small switch whose CPU
+notices. Each reading is about ten requests on one HTTPS connection. With this setting there is half a second between them,
+so that the CPU is not busy without a break.
 
 ## What it sets
 

@@ -1,14 +1,19 @@
 """The MikroTik backend (agent/routeros.py, docs/routeros.md). The answers have the shape a RouterOS 7.25.3 CHR gave;
 FakeSwitch keeps its state the way RouterOS does, rollback scheduler included."""
+import http.server
 import os
 import re
+import ssl
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
 import tests.util  # noqa: F401  (puts agent/ on the path)
+import pin
 import portcfg
 import routeros
+from tests.test_pin import self_signed
 from tests.test_portcfg import cfg
 
 
@@ -33,9 +38,18 @@ class FakeSwitch:
             "/system/resource": {"uptime": "1d2h3m4s", "cpu-load": "7", "total-memory": "1000", "free-memory": "400"},
         }
         self.calls, self.refuse, self.n, self.scripts = [], None, 0, []
+        self.shared, self.on_shared = False, []
+
+    def __enter__(self):
+        self.shared = True
+
+    def __exit__(self, *exc):
+        self.shared = False
 
     def __call__(self, method, path, body=None):
         self.calls.append((method, path, body))
+        self.on_shared.append(self.shared)
+        path, _, only = path.partition("?.proplist=")
         if self.refuse and re.search(self.refuse, path) and method != "GET":
             raise routeros.Refused(f"{method} {path}: HTTP 400 no")
         if path == "/execute":
@@ -54,6 +68,8 @@ class FakeSwitch:
                   "edge-port": "false"}]
         if method == "POST":
             return []
+        if method == "GET" and only:
+            return [{k: v for k, v in e.items() if k in only.split(",")} for e in self.menus[path]]
         if method == "GET":
             return self.menus[path]
         if method == "PUT":
@@ -330,6 +346,10 @@ class ReadOnlyTest(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.b = routeros.RouterOSBackend(tmp.name)
+        self.pauses = []
+        sleep = mock.patch.object(routeros.time, "sleep", self.pauses.append)
+        sleep.start()
+        self.addCleanup(sleep.stop)
         self.sw = self.b.rest.rest = FakeSwitch()
         self.sw.menus["/interface/bridge"][0]["vlan-filtering"] = "false"
         self.sw.menus["/interface/bonding"].append({".id": "*B", "name": "bond-up", "slaves": "ether2,ether3",
@@ -391,6 +411,105 @@ class ReadOnlyTest(unittest.TestCase):
             self.assertGreater(len(self.sw.calls), n)
             self.assertFalse(self.b.table_stale)
 
+    def test_a_reading_shares_a_connection_and_pauses_before_each_request(self):
+        self.b.tick()
+        self.assertEqual((set(self.sw.on_shared), self.sw.shared), ({True}, False))
+        self.assertEqual(self.pauses, [routeros.PAUSE] * len(self.sw.calls))
+
+    def test_without_an_interval_there_is_no_pause(self):
+        self.b.read_every = 0
+        self.b.tick()
+        self.assertEqual(self.pauses, [])
+
+    def test_only_ports_with_a_link_are_asked_for_their_rate(self):
+        self.sw.menus["/interface"][1]["running"] = "false"
+        self.b.tick()
+        monitored = next(c for c in self.sw.calls if c[1] == "/interface/ethernet/monitor")
+        self.assertEqual(monitored[2][".id"], "*1,*3")
+        self.assertEqual([r["up"] for r in self.b.table()], [True, False, True])
+
+
+class SwitchHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"   # keeps the connection open, as RouterOS does
+    seen, connections = [], 0
+
+    def setup(self):
+        super().setup()
+        SwitchHandler.connections += 1
+
+    def do_GET(self):
+        SwitchHandler.seen.append(self.headers.get("Authorization"))
+        if self.path == "/rest/drop":
+            self.close_connection = True
+            return
+        body = b'{"detail": "no such command"}' if self.path == "/rest/bad" else b'{"ok": "true"}'
+        self.send_response(400 if self.path == "/rest/bad" else 200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+class Server(http.server.ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        pass   # the refused client hangs up after the handshake
+
+
+class RestTest(unittest.TestCase):
+    """The client against a real HTTPS server on 127.0.0.1."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        SwitchHandler.seen, SwitchHandler.connections = [], 0
+        httpd = Server(("127.0.0.1", 0), SwitchHandler)
+        self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.ctx.load_cert_chain(*self_signed(self.dir, "switch-a"))
+        httpd.socket = self.ctx.wrap_socket(httpd.socket, server_side=True)
+        threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        self.rest = routeros.Rest("127.0.0.1", httpd.server_address[1], "u", "p", pin.Pins(self.dir))
+
+    def test_requests_share_a_connection_only_inside_with(self):
+        with self.rest:
+            for _ in range(3):
+                self.assertEqual(self.rest("GET", "/x"), {"ok": "true"})
+        self.assertEqual(SwitchHandler.connections, 1)
+        self.rest("GET", "/x")
+        self.rest("GET", "/x")
+        self.assertEqual(SwitchHandler.connections, 3)   # a config is read back over a new connection
+
+    def test_an_error_answer_keeps_the_connection(self):
+        with self.rest:
+            with self.assertRaisesRegex(routeros.Refused, "HTTP 400 no such command"):
+                self.rest("GET", "/bad")
+            self.rest("GET", "/x")
+        self.assertEqual(SwitchHandler.connections, 1)
+
+    def test_a_lost_connection_is_an_oserror_and_the_next_request_connects_again(self):
+        with self.rest:
+            with self.assertRaises(OSError):
+                self.rest("GET", "/drop")
+            self.assertEqual(self.rest("GET", "/x"), {"ok": "true"})
+        self.assertEqual(SwitchHandler.connections, 2)
+
+    def test_another_certificate_never_gets_the_password(self):
+        with self.rest:
+            self.rest("GET", "/x")
+            with self.assertRaises(OSError):
+                self.rest("GET", "/drop")
+            self.ctx.load_cert_chain(*self_signed(self.dir, "switch-b"))
+            SwitchHandler.seen = []
+            with self.assertLogs("dragoman.pin", "ERROR"):
+                for _ in range(2):
+                    with self.assertRaises(pin.PinMismatch):
+                        self.rest("GET", "/x")
+        self.assertEqual(SwitchHandler.seen, [])
+
 
 class NeighbourTest(unittest.TestCase):
     ENTRY = {"interface": "ether1,bond-up,bridge", "mac-address": "02:00:00:00:01:00", "interface-name": "SFP_ 7",
@@ -417,8 +536,8 @@ class ValuesTest(unittest.TestCase):
                          ["sfp-sfpplus24", "qsfpplus1-1", "qsfpplus1-2", "qsfpplus1-3", "qsfpplus1-4"])
 
     def test_the_switch_chips_temperature(self):
-        b = mock.Mock(rest=lambda *a: [{"name": "sfp-temperature", "value": "50"}, {"name": "switch-temperature", "value": "39"}])
-        self.assertEqual(routeros.RouterOSBackend._temperature(b), {"has_temperature": True, "general_temperature": 39})
+        health = [{"name": "sfp-temperature", "value": "50"}, {"name": "switch-temperature", "value": "39"}]
+        self.assertEqual(routeros.RouterOSBackend._temperature(None, lambda *a: health), {"has_temperature": True, "general_temperature": 39})
 
 
 if __name__ == "__main__":

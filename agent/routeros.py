@@ -17,13 +17,12 @@ managed in band), stay as they are. The password goes over HTTPS only, to the pi
 """
 
 import base64
+import http.client
 import json
 import logging
 import os
 import re
 import time
-import urllib.error
-import urllib.request
 
 from backend import POE_8023AF, POE_8023AT
 from cisco_lagmirror import annotate
@@ -35,6 +34,11 @@ from polled import PolledBackend
 log = logging.getLogger("dragoman.routeros")
 
 TIMEOUT = 20
+PAUSE = 0.5                      # seconds between the requests of a reading, with ROUTEROS_READ_EVERY set
+# What a reading uses of /interface, whose full answer is several times as long.
+INTERFACE = (".id,name,type,default-name,running,disabled,rx-byte,tx-byte,rx-packet,tx-packet,rx-drop,tx-drop,rx-error,"
+             "tx-error,link-downs")
+HOST = "mac-address,interface,on-interface,vid,local,invalid,dynamic"
 ROLLBACK = "dragoman-rollback"   # the scheduler entry's name
 OURS = "dragoman"                # the comment of a VLAN table entry the agent made
 LAG = "dragoman-lag"             # the start of the name of a bond the agent made
@@ -48,26 +52,43 @@ class Refused(ValueError):
 
 
 class Rest:
+    """The switch's REST API. Each request has a connection of its own, except inside `with rest:`, where they share one:
+    on a small switch's CPU the TLS handshake costs more than most answers."""
+
     def __init__(self, host, port, user, password, pins):
-        self.base = f"https://{host}:{port}/rest"
-        self.auth = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
-        self.opener = urllib.request.build_opener(pins.https_handler(), webread.NoRedirect)
+        self.connect = lambda: pins.https(host, port, TIMEOUT)
+        self.headers = {"Authorization": "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode(),
+                        "Content-Type": "application/json"}
+        self.shared = None
+
+    def __enter__(self):
+        self.shared = self.connect()   # opened by the first request
+        return self
+
+    def __exit__(self, *exc):
+        self.shared.close()
+        self.shared = None
 
     def __call__(self, method, path, body=None):
-        """One request on a connection of its own; the decoded answer. Raises Refused, or OSError for no answer."""
-        req = urllib.request.Request(self.base + path, method=method,
-                                     data=None if body is None else json.dumps(body).encode(),
-                                     headers={"Authorization": self.auth, "Content-Type": "application/json"})
+        """One request; the decoded answer. Raises Refused, or OSError for no answer."""
+        conn, done = self.shared or self.connect(), False
         try:
-            with self.opener.open(req, timeout=TIMEOUT) as r:
-                raw = webread.read(r)
-        except urllib.error.HTTPError as exc:
+            conn.request(method, "/rest" + path, None if body is None else json.dumps(body).encode(), self.headers)
+            answer = conn.getresponse()
+            status, raw = answer.status, webread.read(answer)
+            done = True
+        except http.client.HTTPException as exc:
+            raise ConnectionError(f"{method} {path}: {type(exc).__name__} {exc}".rstrip()) from None
+        finally:
+            if conn is not self.shared or not done:
+                conn.close()           # a shared one connects again at the next request
+        if status >= 300:
             try:
-                why = json.loads(exc.read(webread.MAX_ERROR))
+                why = json.loads(raw)
                 why = why.get("detail") or why.get("message")
             except (ValueError, AttributeError):
                 why = None
-            raise Refused(f"{method} {path}: HTTP {exc.code} {why or ''}".rstrip()) from None
+            raise Refused(f"{method} {path}: HTTP {status} {why or ''}".rstrip())
         return json.loads(raw) if raw.strip() else None
 
 
@@ -77,6 +98,13 @@ class ReadOnly:
 
     def __init__(self, rest):
         self.rest = rest
+
+    def __enter__(self):
+        self.rest.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        self.rest.__exit__(*exc)
 
     def __call__(self, method, path, body=None):
         if method != "GET" and not (method == "POST" and path.endswith("/monitor")):
@@ -421,35 +449,48 @@ class RouterOSBackend(PolledBackend):
 
     # --- read ---------------------------------------------------------------------------------------------------
     def read_state(self):
-        interfaces = self.rest("GET", "/interface")
+        with self.rest:
+            return self._read_state(self._paced)
+
+    def _paced(self, method, path, body=None):
+        """A request of a reading. READ_EVERY is for a switch with a slow CPU: a pause before each leaves the CPU free for
+        the switch's own work in between."""
+        if self.read_every:
+            time.sleep(PAUSE)
+        return self.rest(method, path, body)
+
+    def _read_state(self, rest):
+        interfaces = rest("GET", "/interface?.proplist=" + INTERFACE)
         ids = {i["name"]: i[".id"] for i in interfaces}
-        ether = ",".join(ids[n] for n in self.ports if n in ids and
-                         next(i for i in interfaces if i["name"] == n).get("type") == "ether")
-        links = self.rest("POST", "/interface/ethernet/monitor", {".id": ether, "once": ""}) if ether else []
-        loops = {e["name"]: e.get("loop-protect-status") for e in self.rest("GET", "/interface/ethernet")}
+        # A port without a link has no rate to ask for.
+        linked = {i["name"] for i in interfaces if i.get("type") == "ether" and yes(i.get("running"))}
+        ether = ",".join(ids[n] for n in self.ports if n in linked)
+        links = rest("POST", "/interface/ethernet/monitor",
+                     {".id": ether, "once": "", ".proplist": "name,rate,full-duplex"}) if ether else []
+        loops = {e["name"]: e.get("loop-protect-status")
+                 for e in rest("GET", "/interface/ethernet?.proplist=name,loop-protect-status")}
         for i in interfaces:
             i["loop-protect-status"] = loops.get(i["name"])
         # A bond made by hand is only shown when nothing is written: the write side knows the agent's own alone.
-        bonds = [b for b in self.rest("GET", "/interface/bonding") if b["name"].startswith(LAG) or
+        bonds = [b for b in rest("GET", "/interface/bonding") if b["name"].startswith(LAG) or
                  self.read_only and b.get("mode") == "802.3ad" and names(b.get("slaves")) & set(self.ports)]
         for b in bonds:
-            b.update((self.rest("POST", "/interface/bonding/monitor", {".id": b[".id"], "once": ""}) or [{}])[0])
-        in_bridge = self.rest("GET", "/interface/bridge/port")
+            b.update((rest("POST", "/interface/bonding/monitor", {".id": b[".id"], "once": ""}) or [{}])[0])
+        in_bridge = rest("GET", "/interface/bridge/port")   # in full: `.about` tells of a port BPDU guard closed
         carriers = set(self.ports) | {b["name"] for b in bonds}
         members = [p[".id"] for p in in_bridge if p.get("interface") in carriers]
         self._poe = self._read_poe(ids) if self.poe else {}
-        stp = self.rest("POST", "/interface/bridge/port/monitor", {".id": ",".join(members), "once": ""}) \
-            if members else []
-        hosts = self.rest("GET", "/interface/bridge/host")
+        stp = rest("POST", "/interface/bridge/port/monitor", {".id": ",".join(members), "once": ""}) if members else []
+        hosts = rest("GET", "/interface/bridge/host?.proplist=" + HOST)
         rows = table(self.ports, interfaces, links, stp, hosts, bonds, in_bridge)
-        r = self.rest("GET", "/system/resource")
+        r = rest("GET", "/system/resource")
         system = {"uptime": seconds(r.get("uptime")), "cpu": r.get("cpu-load"), "mem_total": int(r["total-memory"]),
                   "mem_used": int(r["total-memory"]) - int(r["free-memory"])}
-        return rows, system, neighbours(self.rest("GET", "/ip/neighbor"), self.ports, hosts), self._temperature()
+        return rows, system, neighbours(rest("GET", "/ip/neighbor"), self.ports, hosts), self._temperature(rest)
 
-    def _temperature(self):
+    def _temperature(self, rest):
         try:
-            health = self.rest("GET", "/system/health")
+            health = rest("GET", "/system/health")
         except Refused:
             return {}
         for h in health if isinstance(health, list) else []:   # a virtual RouterOS answers an object with no sensor
