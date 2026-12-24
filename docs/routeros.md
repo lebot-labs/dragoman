@@ -1,8 +1,10 @@
 # MikroTik backend
 
-> **A starting point, tested on a virtual MikroTik only.** It ran against a CHR (RouterOS 7.25.3) and a UniFi Network
-> 10.6.109 lab controller. No physical MikroTik has run it. Start in dry run, on a switch whose loss you can afford and
-> that you can reach another way (serial console, or WinBox by MAC address), and report what you see.
+> **A starting point: reading is proven on one physical switch, writing on a virtual MikroTik only.** A CRS326-24S+2Q+
+> (RouterOS 7.25.2) runs it with `ROUTEROS_READ_ONLY=1` on a UDM Beast (Network 10.5.67). Everything that changes the
+> switch ran against a CHR (RouterOS 7.25.3) and a UniFi Network 10.6.109 lab controller. Start read-only or in dry run, on
+> a switch whose loss you can afford and that you can reach another way (serial console, or WinBox by MAC address), and
+> report what you see.
 
 `DEVICE_BACKEND=routeros` puts a MikroTik switch running RouterOS 7 behind the controller, through its REST API. SwOS has
 no such API and is not supported.
@@ -158,6 +160,11 @@ dissolving it; and the undo of a refused or cutting change while making and whil
 protection switched on and off; Reset Stats; LLDP neighbours; and a port that BPDU guard closed, shown as blocked in the
 controller and enabled again.
 
-Not proven, because a CHR has none of it: anything on a physical switch, link speeds, SFP ports, hardware offload (check
-the `H` flag in `/interface/bridge/port/print` after the first apply), temperature, PoE, and how fast a small switch's
-CPU answers. IGMP snooping and loop protection were set, but no multicast traffic or loop was put through them.
+On a CRS326-24S+2Q+ with `ROUTEROS_READ_ONLY=1`, presented as a USW Pro Aggregation: adoption over inform; link speeds of
+SFP+ ports, counters, MAC table and temperature; a bond of two ports made by hand; the spanning tree's root and a blocked
+port; and its place in the topology, between the UniFi switches at both ends. With `ROUTEROS_READ_EVERY=30` a reading took
+its one 650 MHz core to 46% at most. The controller did not list the pending device under a model code it does not know
+(`CRS326`).
+
+Not proven: any change to a physical switch, hardware offload after one (check the `H` flag in
+`/interface/bridge/port/print` after the first apply), and PoE. IGMP snooping and loop protection were set, but no multicast traffic or loop was put through them.

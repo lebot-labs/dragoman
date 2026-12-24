@@ -1,7 +1,7 @@
 # Contributing
 
-Bug reports, hardware reports, fixes and pull requests for any other switch are all welcome. The MikroTik, Juniper and
-SNMP backends have run on virtual switches only: they are starting points for somebody with the hardware to finish.
+Bug reports, hardware reports, fixes and pull requests for any other switch are all welcome. The Juniper and
+SNMP backends have run on virtual switches only, and the MikroTik one has only read a real one: they are starting points for somebody with the hardware to finish.
 This page is what a change needs to be merged.
 
 ## Setting up
@@ -63,7 +63,7 @@ same, so a backend is mostly translators plus a way to read the switch's state. 
 Arista, Zyxel, Dell and so on). A backend may start on a virtual switch, or read-only, as long as its doc says so
 at the top. These exist and need somebody with the hardware:
 
-- **MikroTik RouterOS 7** exists and has run on a virtual MikroTik only (`docs/routeros.md`): reports from real
+- **MikroTik RouterOS 7** exists, and has made changes on a virtual MikroTik only (`docs/routeros.md`): reports from real
   switches, trying its PoE (`ROUTEROS_POE`), and isolation and storm control, are what it needs next.
 - **Juniper EX and QFX** likewise (`docs/junos.md`): a report of what it reads from live ports comes first.
 - **Brocade and Ruckus ICX** are shown read-only over SSH (`docs/fastiron.md`), from recorded output only: a report from a real
