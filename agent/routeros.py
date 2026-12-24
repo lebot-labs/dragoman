@@ -472,7 +472,7 @@ class RouterOSBackend(PolledBackend):
         self.limits["max_aggregate_sessions"] = len(self.ports) // 2
         self.allow_reboot = os.environ.get("ROUTEROS_ALLOW_REBOOT", "0") == "1" and not self.read_only
         self.poe = int(os.environ.get("ROUTEROS_POE", "0") or 0)   # the budget in watts; 0: PoE left alone
-        self._raw, self._poe, self._chassis_ids = None, {}, True
+        self._raw, self._poe, self._chassis_ids, self._missing = None, {}, True, []
 
     # --- read ---------------------------------------------------------------------------------------------------
     def read_state(self):
@@ -489,6 +489,11 @@ class RouterOSBackend(PolledBackend):
     def _read_state(self, rest):
         interfaces = rest("GET", "/interface?.proplist=" + INTERFACE)
         ids = {i["name"]: i[".id"] for i in interfaces}
+        missing = [n for n in self.ports if n not in ids]
+        if missing and missing != self._missing:   # once, not at every reading
+            log.warning("ROUTEROS_PORTS: %s has no interface %s; shown as a port without a link", self.host,
+                        ", ".join(missing))
+        self._missing = missing
         # A port without a link has no rate to ask for.
         linked = {i["name"] for i in interfaces if i.get("type") == "ether" and yes(i.get("running"))}
         ether = ",".join(ids[n] for n in self.ports if n in linked)

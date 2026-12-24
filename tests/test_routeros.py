@@ -281,6 +281,17 @@ class RouterOSTest(unittest.TestCase):
         self.assertEqual(self.b.system(), {"uptime": 93784, "cpu": "7", "mem_total": 1000, "mem_used": 600})
         self.assertFalse(self.b.environment()["has_temperature"])
 
+    def test_a_mapped_port_that_does_not_exist_is_named_once(self):
+        with self.assertNoLogs("dragoman.routeros", "WARNING"):
+            self.b._read_state(self.sw)
+        self.b.ports = ["ether1", "ether9", "sfp9"]
+        with self.assertLogs("dragoman.routeros", "WARNING") as logs:
+            rows = self.b._read_state(self.sw)[0]
+            self.b._read_state(self.sw)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("no interface ether9, sfp9;", logs.output[0])
+        self.assertEqual([r["up"] for r in rows], [True, False, False])
+
     def test_lldp_neighbours_by_chassis_id(self):
         self.sw.menus["/ip/neighbor/lldp"] = [
             {"interface": "ether2,bridge", "mac-address": "02:00:00:00:00:DD", "lldp-chassis-id": "02:00:00:00:00:DC",
