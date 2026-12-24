@@ -471,7 +471,8 @@ class RouterOSBackend(PolledBackend):
             self.rest, self.features = ReadOnly(self.rest), frozenset()
         self.limits["max_aggregate_sessions"] = len(self.ports) // 2
         self.allow_reboot = os.environ.get("ROUTEROS_ALLOW_REBOOT", "0") == "1" and not self.read_only
-        self.poe = int(os.environ.get("ROUTEROS_POE", "0") or 0)   # the budget in watts; 0: PoE left alone
+        # The budget in watts; 0: PoE left alone. The controller cannot show PoE without offering to change it.
+        self.poe = 0 if self.read_only else int(os.environ.get("ROUTEROS_POE", "0") or 0)
         self._raw, self._poe, self._chassis_ids, self._missing = None, {}, True, []
 
     # --- read ---------------------------------------------------------------------------------------------------

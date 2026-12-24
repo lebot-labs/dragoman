@@ -56,7 +56,8 @@ alone cannot be named, since `qsfpplus1-1` reads as a range.
 `ROUTEROS_READ_ONLY=1` shows the switch in the controller and never changes it: ports, traffic, clients, spanning tree and
 its place in the topology. Every request that is not a read is refused inside the agent, the controller is offered no
 switch feature, and the config it sends is ignored, so a port setting made there has no effect. VLAN filtering may be off,
-and bonds made by hand are shown as aggregations: name their ports in `ROUTEROS_PORTS`, not the bond.
+and bonds made by hand are shown as aggregations: name their ports in `ROUTEROS_PORTS`, not the bond. PoE is not shown,
+since the controller would offer to change it: `ROUTEROS_POE` is refused.
 
 Give the login a group that cannot write, so that the switch refuses a change too:
 

@@ -436,7 +436,8 @@ class ReadOnlyTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         env = mock.patch.dict(os.environ, {
             "ROUTEROS_HOST": "192.0.2.9", "ROUTEROS_USER": "u", "ROUTEROS_PW": "p", "ROUTEROS_PORTS": "ether1-3",
-            "ROUTEROS_READ_ONLY": "1", "ROUTEROS_APPLY": "1", "ROUTEROS_ALLOW_REBOOT": "1", "ROUTEROS_READ_EVERY": "30"})
+            "ROUTEROS_READ_ONLY": "1", "ROUTEROS_APPLY": "1", "ROUTEROS_ALLOW_REBOOT": "1", "ROUTEROS_READ_EVERY": "30",
+            "ROUTEROS_POE": "150"})
         env.start()
         self.addCleanup(env.stop)
         self.dir = tmp.name
@@ -490,6 +491,11 @@ class ReadOnlyTest(unittest.TestCase):
     def test_no_feature_is_offered(self):
         self.assertEqual(self.b.features, frozenset())
         self.assertFalse(self.b.capabilities()["switch_caps"]["feature_caps"])
+
+    def test_no_poe_is_offered(self):
+        self.b.tick()
+        self.assertEqual((self.b.poe_ports(), self.b.poe_budget()), ({}, 0))
+        self.assertFalse([c for c in self.sw.calls if "poe" in c[1]])
 
     def test_a_bond_made_by_hand_is_shown(self):
         self.sw.menus["/interface/bridge/host"].append(

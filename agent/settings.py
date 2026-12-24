@@ -462,6 +462,8 @@ def validate(env):
         for name in ("ROUTEROS_APPLY", "ROUTEROS_ALLOW_REBOOT"):
             if env.get(name) == "1":
                 errors.append(f"{name}=1: not possible with ROUTEROS_READ_ONLY=1")
+        if int(env.get("ROUTEROS_POE") or 0):
+            errors.append(f"ROUTEROS_POE={env['ROUTEROS_POE']}: not possible with ROUTEROS_READ_ONLY=1")
     if backend == "swos" and env.get("SWOS_APPLY") == "1" and not int(env.get("SWOS_UPLINK") or 0):
         errors.append("SWOS_UPLINK: required with SWOS_APPLY=1 (nothing on SwOS undoes a change that cuts the agent off)")
     if backend in ("routeros", "swos", "tplink", "junos", "fastiron", "snmp"):
