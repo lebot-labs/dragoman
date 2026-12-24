@@ -415,7 +415,8 @@ class ReadOnlyTest(unittest.TestCase):
             "ROUTEROS_READ_ONLY": "1", "ROUTEROS_APPLY": "1", "ROUTEROS_ALLOW_REBOOT": "1", "ROUTEROS_READ_EVERY": "30"})
         env.start()
         self.addCleanup(env.stop)
-        self.b = routeros.RouterOSBackend(tmp.name)
+        self.dir = tmp.name
+        self.b = routeros.RouterOSBackend(self.dir)
         self.pauses = []
         sleep = mock.patch.object(routeros.time, "sleep", self.pauses.append)
         sleep.start()
@@ -435,6 +436,16 @@ class ReadOnlyTest(unittest.TestCase):
         with mock.patch.object(routeros.polled, "CHECK_EVERY", 0):
             self.b.tick()
         self.assertEqual(self.changes(), [])
+
+    def test_an_adoption_while_read_only_is_held_once_applying(self):
+        self.b.first.release()   # an earlier adoption's first push went through
+        self.b.adopted()
+        with mock.patch.dict(os.environ, {"ROUTEROS_READ_ONLY": "0"}):
+            later = routeros.RouterOSBackend(self.dir)
+        later.rest = FakeSwitch()
+        self.assertIs(later.first.held, True)
+        self.assertIsNot(later.apply(cfg({2: {"pvid": 20}})), True)
+        self.assertEqual([c for c in later.rest.calls if c[0] != "GET"], [])
 
     def test_no_command_reaches_the_switch(self):
         self.b.poe = 150

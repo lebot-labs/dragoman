@@ -572,10 +572,6 @@ class RouterOSBackend(PolledBackend):
         return want._replace(ports={i: p._replace(stp=True) for i, p in want.ports.items()})
 
     # --- write --------------------------------------------------------------------------------------------------
-    def adopted(self):
-        if not self.read_only:   # nothing will be applied, so there is no first push to hold
-            super().adopted()
-
     def _reconcile(self, drift=False):
         # Read-only: the config counts as taken, or the controller would show the switch as Provisioning for good.
         return True if self.read_only else super()._reconcile(drift)
