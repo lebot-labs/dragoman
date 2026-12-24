@@ -70,9 +70,10 @@ func switchCaps(f openwrt.Features) map[string]any {
 		bit int
 	}{{f.Isolation, capbits.SwitchCapPortIsolation}, {f.StormControl, capbits.SwitchCapStormControl},
 		{f.EgressLimit, capbits.SwitchCapEgressRateLimit}, {f.IGMPSnooping, capbits.SwitchCapIGMPSnooping},
+		{f.IGMPSnooping && f.IGMPAdvanced, capbits.SwitchCapIGMPSnoopingAdvanced},
 		{f.Jumbo, capbits.SwitchCapJumbo}, {f.DHCPSnooping, capbits.SwitchCapDHCPSnooping},
 		{f.LoopProtection, capbits.SwitchCapKeepaliveLoopProtection}, {f.LAG, capbits.SwitchCapLACP}, {f.PortSecurity, capbits.SwitchCapPortSecurity},
-		{f.Dot1X, capbits.SwitchCapDot1X}} {
+		{f.Dot1X, capbits.SwitchCapDot1X}, {f.QoS, capbits.SwitchCapProAVQoS}} {
 		if c.on {
 			caps |= c.bit
 		}
@@ -92,6 +93,9 @@ func switchCaps(f openwrt.Features) map[string]any {
 		"vlan_caps":           capbits.SwitchVLANCapAccess | capbits.SwitchVLANCapTagging,
 		"igmp_snoop_caps":     0,
 		"max_mirror_sessions": mirrors,
+	}
+	if f.QoS {
+		out["max_qos_profiles"], out["max_class_maps"] = openwrt.MaxQoSProfiles, openwrt.MaxQoSPolicies
 	}
 	if f.LAG {
 		out["max_aggregate_sessions"] = openwrt.MaxLAGs

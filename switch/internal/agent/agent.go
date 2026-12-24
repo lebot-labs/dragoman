@@ -76,6 +76,8 @@ type Agent struct {
 	modulesAt    time.Time                      // when they were read
 	tcApplied    []openwrt.TCRule               // the tc rules on the ports, as the agent last set them
 	tcKnown      bool                           // false until the first syncTC: the ports' rules are unknown
+	strict       bool                           // the ports serve their queues in order (syncQueues)
+	queuesKnown  bool                           // false until the first syncQueues
 	tcRefused    map[string]bool                // ports with a rule the chip did not take
 	poe          poe.Status                     // this round's PoE readings
 	poeCycle     map[string]time.Time           // ports without power for a power cycle, and until when
@@ -91,6 +93,10 @@ type Agent struct {
 	aliases      map[string]string // the port names as the agent last set them
 	aliasesKnown bool
 	routing      bool                          // networks are routed
+	guardTable   string                        // the DHCP guard's table as loaded, "" for none
+	guardWanted  bool                          // the last rules hand it frames
+	guardKnown   bool                          // a table of an earlier run was looked for
+	guardAt      time.Time                     // when it was last seen in the kernel
 	fenceTried   time.Time                     // when the firewall was last asked to load its rules again
 	counterBase  map[string]telemetry.Counters // per port, the counters at its last Reset Stats
 }
@@ -306,6 +312,10 @@ func (a *Agent) inform(ctx context.Context) (bool, time.Duration) {
 	}
 	if reason := a.replayed(plain, key); reason != "" {
 		a.log.Printf("inform: answer ignored: %s", reason)
+		return true, pendingWait
+	}
+	if kind := unproven(plain, key); kind != "" {
+		a.logOnce("unproven", "inform: %s answer ignored: this device is not adopted", kind)
 		return true, pendingWait
 	}
 	if text := badKey(plain, key); text != "" {
