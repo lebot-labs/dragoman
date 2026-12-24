@@ -1,6 +1,7 @@
 """MikroTik backend: a RouterOS 7 switch behind the UniFi controller, over its REST API (docs/routeros.md).
 
-  read     /interface, /interface/ethernet/monitor, the bridge's ports and MAC table, /ip/neighbor, /system/resource
+  read     /interface, /interface/ethernet/monitor, the bridge's ports, MAC table and spanning-tree root, /ip/neighbor,
+           /system/resource
   LAG      a UniFi aggregation is an LACP bond dragoman-lag<N>, which takes its ports' place in the bridge
   PoE      only with ROUTEROS_POE set: written from MikroTik's manual, never run on a switch
   write    each port's pvid, frame types, edge and BPDU guard on the bridge, its comment (the UniFi name) and whether
@@ -486,7 +487,23 @@ class RouterOSBackend(PolledBackend):
         r = rest("GET", "/system/resource")
         system = {"uptime": seconds(r.get("uptime")), "cpu": r.get("cpu-load"), "mem_total": int(r["total-memory"]),
                   "mem_used": int(r["total-memory"]) - int(r["free-memory"])}
-        return rows, system, neighbours(rest("GET", "/ip/neighbor"), self.ports, hosts), self._temperature(rest)
+        return rows, system, neighbours(rest("GET", "/ip/neighbor"), self.ports, hosts), \
+            {**self._temperature(rest), **self._root(rest)}
+
+    def _root(self, rest):
+        """The spanning tree's root and the bridge's own priority. The agent's MAC stays the root while the bridge is it:
+        the bridge's MAC may be another of the switch's. Without spanning tree there is nothing to say."""
+        try:
+            m = (rest("POST", "/interface/bridge/monitor", {".id": self.bridge, "once": ""}) or [{}])[0]
+        except Refused:
+            return {}
+        out, (own, root) = {}, [re.fullmatch(r"0x([0-9A-Fa-f]+)\.([0-9A-Fa-f:]{17})", m.get(k) or "")
+                                for k in ("bridge-id", "root-bridge-id")]
+        if own:
+            out["stp_priority"] = int(own[1], 16)
+        if root and not yes(m.get("root-bridge")):
+            out["root_switch"] = root[2].lower()
+        return out
 
     def _temperature(self, rest):
         try:
